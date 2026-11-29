@@ -1,4 +1,6 @@
 import datetime as dt
+import tomllib
+from pathlib import Path
 
 import pytest
 
@@ -24,7 +26,10 @@ def test_package_version_falls_back_to_pyproject(monkeypatch):
         raise lagun.PackageNotFoundError
 
     monkeypatch.setattr(lagun, "version", missing)
-    assert lagun._resolve_version() == "0.3.0"
+    project = tomllib.loads(
+        (Path(__file__).parents[2] / "pyproject.toml").read_text()
+    )["project"]
+    assert lagun._resolve_version() == project["version"]
 
 
 def test_package_version_unknown_when_pyproject_cannot_be_read(monkeypatch):
