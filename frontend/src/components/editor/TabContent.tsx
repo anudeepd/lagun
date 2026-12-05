@@ -1992,56 +1992,129 @@ function TableTab({ tab, active = true }: Props) {
   return (
     <div className="flex flex-col h-full min-h-0">
       {/* Toolbar */}
-      <div className="flex select-none items-center flex-wrap gap-2 px-3 py-1.5 bg-surface-900 border-b border-surface-800">
-        {/* The toolbar is chrome and stays unselectable, but this caption is the
-            table's identity: double-clicking it must still select the name so it
-            can be copied. */}
-        <span className="text-xs text-muted min-w-0 truncate max-w-full select-text" title={`${tab.database}.${tab.table}`}>{tab.database}.{tab.table}</span>
-        <div className="flex-1 min-w-4" />
-        {/* Global search input — shown in data view */}
-        {view === 'data' && (
-          <div className="lagun-table-search relative flex h-7 w-52 max-w-full items-center rounded-md border border-surface-700 bg-surface-950 focus-within:border-brand-400">
-            <Search size={14} className="pointer-events-none absolute left-2 text-muted" aria-hidden="true" />
-            <input
-              type="text"
-              value={globalSearch}
-              onChange={e => setGlobalSearch(e.target.value)}
-              onKeyDown={e => {
-                if (e.key === 'Enter') {
-                  e.preventDefault()
-                  if (isImeComposing(e)) return
-                  if (globalSearchTimerRef.current !== null) {
-                    window.clearTimeout(globalSearchTimerRef.current)
-                    globalSearchTimerRef.current = null
+      <div className="select-none border-b border-surface-800 bg-surface-900">
+        <div className="flex flex-wrap items-center gap-2 px-3 py-1.5">
+          {/* The toolbar is chrome and stays unselectable, but this caption is the
+              table's identity: double-clicking it must still select the name so it
+              can be copied. */}
+          <span className="text-xs text-muted min-w-0 truncate max-w-full select-text" title={`${tab.database}.${tab.table}`}>{tab.database}.{tab.table}</span>
+
+          {/* View toggle */}
+          <div className="relative flex rounded-md overflow-hidden border border-surface-700 bg-surface-800">
+            <button
+              type="button"
+              className={`relative z-10 px-2.5 py-0.5 text-xs transition-colors focus:outline-none focus-visible:ring-inset focus-visible:ring-2 focus-visible:ring-brand-400 ${view === 'schema' ? 'text-white' : 'text-muted hover:text-slate-200'}`}
+              onClick={() => setView('schema')}
+            >
+              {view === 'schema' && <m.span layoutId={`table-view-${tab.id}`} className="absolute inset-0 -z-10 bg-brand-600" transition={surfaceTransition} />}
+              Schema
+            </button>
+            <button
+              type="button"
+              className={`relative z-10 px-2.5 py-0.5 text-xs transition-colors focus:outline-none focus-visible:ring-inset focus-visible:ring-2 focus-visible:ring-brand-400 ${view === 'data' ? 'text-white' : 'text-muted hover:text-slate-200'}`}
+              onClick={() => setView('data')}
+            >
+              {view === 'data' && <m.span layoutId={`table-view-${tab.id}`} className="absolute inset-0 -z-10 bg-brand-600" transition={surfaceTransition} />}
+              Data
+            </button>
+          </div>
+
+          <div className="flex-1 min-w-4" />
+
+          {/* Global search input — shown in data view */}
+          {view === 'data' && (
+            <div className="lagun-table-search relative flex h-7 w-52 max-w-full items-center rounded-md border border-surface-700 bg-surface-950 focus-within:border-brand-400">
+              <Search size={14} className="pointer-events-none absolute left-2 text-muted" aria-hidden="true" />
+              <input
+                type="text"
+                value={globalSearch}
+                onChange={e => setGlobalSearch(e.target.value)}
+                onKeyDown={e => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    if (isImeComposing(e)) return
+                    if (globalSearchTimerRef.current !== null) {
+                      window.clearTimeout(globalSearchTimerRef.current)
+                      globalSearchTimerRef.current = null
+                    }
+                    void loadDataRef.current(undefined, globalSearch, appliedWhereRef.current, undefined, true)
+                    return
                   }
-                  void loadDataRef.current(undefined, globalSearch, appliedWhereRef.current, undefined, true)
+                  if (e.key !== 'Escape') return
+                  e.preventDefault()
+                  if (globalSearch) handleClearSearch()
+                  e.currentTarget.blur()
+                }}
+                placeholder="Search all columns…"
+                aria-label="Search all columns"
+                className="h-full w-full min-w-0 rounded-md bg-transparent pl-7 pr-7 text-xs text-slate-200 placeholder:text-muted focus:outline-none"
+              />
+              {globalSearch && (
+                <button
+                  type="button"
+                  onClick={handleClearSearch}
+                  className="absolute right-1 flex h-5 w-5 items-center justify-center rounded text-muted hover:bg-surface-800 hover:text-slate-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-400"
+                  aria-label="Clear column search"
+                >
+                  <X size={12} />
+                </button>
+              )}
+            </div>
+          )}
+
+          {view === 'data' && (
+            <button
+              type="button"
+              onClick={() => setShowImport(true)}
+              className="flex items-center gap-1 px-2 py-0.5 text-xs rounded-md text-muted hover:text-slate-300 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-400"
+              title="Import data"
+            >
+              <Upload size={14} /> Import
+            </button>
+          )}
+          {view === 'data' && result && !result.error && (
+            <button
+              type="button"
+              onClick={() => {
+                if (selectedRows.length > 0) {
+                  const selected = gridRef.current?.getSelectedData()
+                  setDataExportContext({
+                    rowsOverride: selected && selected.rows.length > 0
+                      ? selected
+                      : buildSelectedRowsExportData(result, selectedRows, columns),
+                    rowsOverrideLabel: 'selected rows',
+                  })
                   return
                 }
-                if (e.key !== 'Escape') return
-                e.preventDefault()
-                if (globalSearch) handleClearSearch()
-                e.currentTarget.blur()
+                setDataExportContext({
+                  rowsOverride: buildTableDataExportData(result, gridRef.current, columns),
+                })
               }}
-              placeholder="Search all columns…"
-              aria-label="Search all columns"
-              className="h-full w-full min-w-0 rounded-md bg-transparent pl-7 pr-7 text-xs text-slate-200 placeholder:text-muted focus:outline-none"
-            />
-            {globalSearch && (
-              <button
-                type="button"
-                onClick={handleClearSearch}
-                className="absolute right-1 flex h-5 w-5 items-center justify-center rounded text-muted hover:bg-surface-800 hover:text-slate-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-400"
-                aria-label="Clear column search"
-              >
-                <X size={12} />
-              </button>
-            )}
-          </div>
-        )}
-        {/* Row affordances: insert and delete were right-click-only, which the
-            README describes as "directly in the grid". */}
+              className="flex items-center gap-1 px-2 py-0.5 text-xs rounded-md text-muted hover:text-slate-300 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-400"
+              title="Export data"
+            >
+              <Download size={14} /> Export
+            </button>
+          )}
+          {view === 'data' && (
+            <Tooltip label={refreshing ? 'Refreshing data' : 'Refresh data'}>
+            <button
+              type="button"
+              onClick={() => { setPendingChanges(new Map()); setInsertDrafts(new Map()); setInsertDraftAnchors(new Map()); void loadData() }}
+              aria-label={refreshing ? 'Refreshing data' : 'Refresh data'}
+              disabled={initialLoading || refreshing}
+              className={`lagun-hit-target rounded-md focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-400 disabled:cursor-wait ${refreshing ? 'text-muted' : 'text-muted hover:text-slate-200'}`}
+            >
+              <RefreshIcon refreshing={refreshing} size={14} />
+            </button>
+            </Tooltip>
+          )}
+        </div>
+
+        {/* Data actions rail: editing, filtering and result affordances stay
+            together instead of competing with search and import/export. */}
         {view === 'data' && (
-          <div className="flex items-center gap-1">
+          <div className="flex flex-wrap items-center gap-2 border-t border-surface-800 px-3 py-1.5">
             <button
               type="button"
               onClick={handleCreateEmptyRow}
@@ -2066,189 +2139,124 @@ function TableTab({ tab, active = true }: Props) {
               <Trash2 size={14} aria-hidden="true" />
               Delete{selectedRows.some(row => !row.__lagun_insertDraft) ? ` ${selectedRows.filter(row => !row.__lagun_insertDraft).length}` : ''}
             </button>
-          </div>
-        )}
-        {/* Filter toggle button */}
-        {view === 'data' && (
-          <button
-            type="button"
-            onClick={() => setShowFilterBar(v => !v)}
-            className={`flex items-center gap-1 px-2 py-0.5 text-xs rounded-md transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-400 ${showFilterBar || appliedWhere ? 'text-brand-400 bg-brand-950 border border-brand-800' : 'text-muted hover:text-slate-300'}`}
-            title="Toggle WHERE filter"
-          >
-            <Filter size={14} />
-            {appliedWhere ? 'Filtered' : 'Filter'}
-          </button>
-        )}
-        {/* Column visibility picker */}
-        {view === 'data' && result && result.columns.length > 0 && (
-          <div className="relative" ref={colPickerRef}>
+
+            <span className="mx-0.5 h-4 w-px bg-surface-700" aria-hidden="true" />
+
             <button
               type="button"
-              onClick={() => setShowColPicker(v => !v)}
-              className={`flex items-center gap-1 px-2 py-0.5 text-xs rounded-md transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-400 ${
-                hiddenColumns.size > 0
-                  ? 'text-brand-400 bg-brand-950 border border-brand-800'
-                  : 'text-muted hover:text-slate-300'
-              }`}
-              title="Select visible columns"
+              onClick={() => setShowFilterBar(v => !v)}
+              className={`flex items-center gap-1 px-2 py-0.5 text-xs rounded-md transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-400 ${showFilterBar || appliedWhere ? 'text-brand-400 bg-brand-950 border border-brand-800' : 'text-muted hover:text-slate-300'}`}
+              title="Toggle WHERE filter"
             >
-              <Eye size={14} />
-              Columns{hiddenColumns.size > 0 ? ` (${result.columns.length - hiddenColumns.size}/${result.columns.length})` : ''}
+              <Filter size={14} />
+              {appliedWhere ? 'Filtered' : 'Filter'}
             </button>
-            <AnimatePresence>
-            {showColPicker && (
-              <m.div initial={{ opacity: 0, y: -motionDistance.surface, scale: 0.92 }} animate={{ opacity: 1, y: 0, scale: 1, transition: surfaceTransition }} exit={{ opacity: 0, y: -motionDistance.subtle, scale: 0.94, transition: exitTransition }} className="absolute right-0 top-full z-popover mt-1 flex w-52 flex-col rounded-lg border border-surface-700 bg-surface-900 shadow-lg">
-                <div className="px-2 pt-2 pb-1">
-                  <input
-                    type="text"
-                    ref={colSearchRef}
-                    value={colSearch}
-                    onChange={e => setColSearch(e.target.value)}
-                    placeholder="Filter columns…"
-                    className="lagun-field w-full bg-surface-800 border border-surface-700 rounded-md px-2 py-0.5 text-xs text-slate-300 placeholder-muted focus:outline-none focus:ring-2 focus:ring-brand-400 focus:border-brand-400"
-                  />
-                </div>
-                <label className="flex items-center gap-2 px-3 py-1 hover:bg-surface-800 cursor-pointer border-b border-surface-700">
-                  <input
-                    type="checkbox"
-                    checked={hiddenColumns.size === 0}
-                    onChange={e => setHiddenColumns(e.target.checked ? new Set() : new Set(result.columns))}
-                    className="accent-brand-500 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-400"
-                  />
-                  <span className="text-xs text-slate-200 font-semibold">All</span>
-                </label>
-                <div className="max-h-60 overflow-y-auto">
-                  {(sortColsAlpha ? result.columns.toSorted((a, b) => a.localeCompare(b)) : result.columns)
-                    .filter(col => !colSearch || col.toLowerCase().includes(colSearch.toLowerCase()))
-                    .map(col => (
-                      <label key={col} className="flex items-center gap-2 px-3 py-1 hover:bg-surface-800 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={!hiddenColumns.has(col)}
-                          onChange={e => {
-                            setHiddenColumns(prev => {
-                              const next = new Set(prev)
-                              if (e.target.checked) next.delete(col)
-                              else next.add(col)
-                              return next
-                            })
-                          }}
-                          className="accent-brand-500 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-400"
-                        />
-                        <span className="text-xs text-slate-300 font-mono truncate" title={col}>{col}</span>
-                      </label>
-                    ))}
-                </div>
-                <label className="flex items-center gap-2 px-3 py-1.5 hover:bg-surface-800 cursor-pointer border-t border-surface-700">
-                  <input
-                    type="checkbox"
-                    checked={sortColsAlpha}
-                    onChange={e => setSortColsAlpha(e.target.checked)}
-                    className="accent-brand-500 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-400"
-                  />
-                  <span className="text-xs text-muted">Sort alphabetically</span>
-                </label>
-              </m.div>
+
+            {result && result.columns.length > 0 && (
+              <div className="relative" ref={colPickerRef}>
+                <button
+                  type="button"
+                  onClick={() => setShowColPicker(v => !v)}
+                  className={`flex items-center gap-1 px-2 py-0.5 text-xs rounded-md transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-400 ${
+                    hiddenColumns.size > 0
+                      ? 'text-brand-400 bg-brand-950 border border-brand-800'
+                      : 'text-muted hover:text-slate-300'
+                  }`}
+                  title="Select visible columns"
+                >
+                  <Eye size={14} />
+                  Columns{hiddenColumns.size > 0 ? ` (${result.columns.length - hiddenColumns.size}/${result.columns.length})` : ''}
+                </button>
+                <AnimatePresence>
+                {showColPicker && (
+                  <m.div initial={{ opacity: 0, y: -motionDistance.surface, scale: 0.92 }} animate={{ opacity: 1, y: 0, scale: 1, transition: surfaceTransition }} exit={{ opacity: 0, y: -motionDistance.subtle, scale: 0.94, transition: exitTransition }} className="absolute right-0 top-full z-popover mt-1 flex w-52 flex-col rounded-lg border border-surface-700 bg-surface-900 shadow-lg">
+                    <div className="px-2 pt-2 pb-1">
+                      <input
+                        type="text"
+                        ref={colSearchRef}
+                        value={colSearch}
+                        onChange={e => setColSearch(e.target.value)}
+                        placeholder="Filter columns…"
+                        className="lagun-field w-full bg-surface-800 border border-surface-700 rounded-md px-2 py-0.5 text-xs text-slate-300 placeholder-muted focus:outline-none focus:ring-2 focus:ring-brand-400 focus:border-brand-400"
+                      />
+                    </div>
+                    <label className="flex items-center gap-2 px-3 py-1 hover:bg-surface-800 cursor-pointer border-b border-surface-700">
+                      <input
+                        type="checkbox"
+                        checked={hiddenColumns.size === 0}
+                        onChange={e => setHiddenColumns(e.target.checked ? new Set() : new Set(result.columns))}
+                        className="accent-brand-500 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-400"
+                      />
+                      <span className="text-xs text-slate-200 font-semibold">All</span>
+                    </label>
+                    <div className="max-h-60 overflow-y-auto">
+                      {(sortColsAlpha ? result.columns.toSorted((a, b) => a.localeCompare(b)) : result.columns)
+                        .filter(col => !colSearch || col.toLowerCase().includes(colSearch.toLowerCase()))
+                        .map(col => (
+                          <label key={col} className="flex items-center gap-2 px-3 py-1 hover:bg-surface-800 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={!hiddenColumns.has(col)}
+                              onChange={e => {
+                                setHiddenColumns(prev => {
+                                  const next = new Set(prev)
+                                  if (e.target.checked) next.delete(col)
+                                  else next.add(col)
+                                  return next
+                                })
+                              }}
+                              className="accent-brand-500 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-400"
+                            />
+                            <span className="text-xs text-slate-300 font-mono truncate" title={col}>{col}</span>
+                          </label>
+                        ))}
+                    </div>
+                    <label className="flex items-center gap-2 px-3 py-1.5 hover:bg-surface-800 cursor-pointer border-t border-surface-700">
+                      <input
+                        type="checkbox"
+                        checked={sortColsAlpha}
+                        onChange={e => setSortColsAlpha(e.target.checked)}
+                        className="accent-brand-500 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-400"
+                      />
+                      <span className="text-xs text-muted">Sort alphabetically</span>
+                    </label>
+                  </m.div>
+                )}
+                </AnimatePresence>
+              </div>
             )}
-            </AnimatePresence>
+
+            {result && !result.error && result.columns.length > 0 && (
+              <button
+                type="button"
+                onClick={() => gridRef.current?.clearSort()}
+                disabled={!dataSortActive}
+                className={`flex items-center gap-1 px-2 py-0.5 text-xs rounded-md transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-400 disabled:cursor-default ${
+                  dataSortActive
+                    ? 'text-brand-400 bg-brand-950 border border-brand-800 hover:text-brand-300'
+                    : 'text-muted'
+                }`}
+                title="Clear data sorting"
+              >
+                <ArrowUpDown size={14} /> Clear Sort
+              </button>
+            )}
+
+            <div className="flex-1 min-w-4" />
+
+            <m.div
+              key={`data-limit-${limit}`}
+              initial={{ scale: 0.94, y: 2 }}
+              animate={{ scale: 1, y: 0 }}
+              whileHover={{ scale: 1.025 }}
+              whileTap={{ scale: 0.96 }}
+              transition={surfaceTransition}
+              className="flex items-center gap-1 text-xs text-muted rounded-md"
+            >
+              <span>Limit</span>
+              <LimitSelect value={limit} options={LIMIT_OPTIONS} onChange={handleLimitChange} />
+            </m.div>
           </div>
-        )}
-        {view === 'data' && result && !result.error && result.columns.length > 0 && (
-          <button
-            type="button"
-            onClick={() => gridRef.current?.clearSort()}
-            disabled={!dataSortActive}
-            className={`flex items-center gap-1 px-2 py-0.5 text-xs rounded-md transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-400 disabled:cursor-default ${
-              dataSortActive
-                ? 'text-brand-400 bg-brand-950 border border-brand-800 hover:text-brand-300'
-                : 'text-muted'
-            }`}
-            title="Clear data sorting"
-          >
-            <ArrowUpDown size={14} /> Clear Sort
-          </button>
-        )}
-        {/* Limit selector — only shown in data view */}
-        {view === 'data' && (
-          <m.div
-            key={`data-limit-${limit}`}
-            initial={{ scale: 0.94, y: 2 }}
-            animate={{ scale: 1, y: 0 }}
-            whileHover={{ scale: 1.025 }}
-            whileTap={{ scale: 0.96 }}
-            transition={surfaceTransition}
-            className="flex items-center gap-1 text-xs text-muted rounded-md"
-          >
-            <span>Limit</span>
-            <LimitSelect value={limit} options={LIMIT_OPTIONS} onChange={handleLimitChange} />
-          </m.div>
-        )}
-        {/* View toggle */}
-        <div className="relative flex rounded-md overflow-hidden border border-surface-700 bg-surface-800">
-          <button
-            type="button"
-            className={`relative z-10 px-2.5 py-0.5 text-xs transition-colors focus:outline-none focus-visible:ring-inset focus-visible:ring-2 focus-visible:ring-brand-400 ${view === 'schema' ? 'text-white' : 'text-muted hover:text-slate-200'}`}
-            onClick={() => setView('schema')}
-          >
-            {view === 'schema' && <m.span layoutId={`table-view-${tab.id}`} className="absolute inset-0 -z-10 bg-brand-600" transition={surfaceTransition} />}
-            Schema
-          </button>
-          <button
-            type="button"
-            className={`relative z-10 px-2.5 py-0.5 text-xs transition-colors focus:outline-none focus-visible:ring-inset focus-visible:ring-2 focus-visible:ring-brand-400 ${view === 'data' ? 'text-white' : 'text-muted hover:text-slate-200'}`}
-            onClick={() => setView('data')}
-          >
-            {view === 'data' && <m.span layoutId={`table-view-${tab.id}`} className="absolute inset-0 -z-10 bg-brand-600" transition={surfaceTransition} />}
-            Data
-          </button>
-        </div>
-        {view === 'data' && (
-          <button
-            type="button"
-            onClick={() => setShowImport(true)}
-            className="flex items-center gap-1 px-2 py-0.5 text-xs rounded-md text-muted hover:text-slate-300 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-400"
-            title="Import data"
-          >
-            <Upload size={14} /> Import
-          </button>
-        )}
-        {view === 'data' && result && !result.error && (
-          <button
-            type="button"
-            onClick={() => {
-              if (selectedRows.length > 0) {
-                const selected = gridRef.current?.getSelectedData()
-                setDataExportContext({
-                  rowsOverride: selected && selected.rows.length > 0
-                    ? selected
-                    : buildSelectedRowsExportData(result, selectedRows, columns),
-                  rowsOverrideLabel: 'selected rows',
-                })
-                return
-              }
-              setDataExportContext({
-                rowsOverride: buildTableDataExportData(result, gridRef.current, columns),
-              })
-            }}
-            className="flex items-center gap-1 px-2 py-0.5 text-xs rounded-md text-muted hover:text-slate-300 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-400"
-            title="Export data"
-          >
-            <Download size={14} /> Export
-          </button>
-        )}
-        {view === 'data' && (
-          <Tooltip label={refreshing ? 'Refreshing data' : 'Refresh data'}>
-          <button
-            type="button"
-            onClick={() => { setPendingChanges(new Map()); setInsertDrafts(new Map()); setInsertDraftAnchors(new Map()); void loadData() }}
-            aria-label={refreshing ? 'Refreshing data' : 'Refresh data'}
-            disabled={initialLoading || refreshing}
-            className={`lagun-hit-target rounded-md focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-400 disabled:cursor-wait ${refreshing ? 'text-muted' : 'text-muted hover:text-slate-200'}`}
-          >
-            <RefreshIcon refreshing={refreshing} size={14} />
-          </button>
-          </Tooltip>
         )}
       </div>
 
