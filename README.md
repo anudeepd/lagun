@@ -120,8 +120,8 @@ resolved once and never change while the process runs.
 ## Performance
 
 Measured on an Apple silicon Mac mini with local MariaDB 13.0.2, macOS, and
-`oha` 1.17. The Python baseline is this repository's `main` branch running the
-same MariaDB and SQLite data. Full method and raw JSON are in
+`oha` 1.17. The baseline is the pre-rewrite Python server running the same
+MariaDB and SQLite data. Full method and raw JSON are in
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 | Workload | Rust | Python | Ratio |
@@ -239,13 +239,9 @@ cd frontend && npm run dev          # Vite on :5173, proxying /api to :8000
 cargo test                                  # 31 unit tests, no database needed
 cargo test --test integration -- --ignored  # 15 live API tests on real MariaDB
 make e2e                                    # 64 Playwright user journeys
-python3 tools/differential.py               # 32 API cases against a Python server
 ```
 
-The differential harness expects a Python server on `:8081` and a Rust server
-on `:8080`, both pointed at the same MariaDB. It normalizes ids and timings and
-reports any response difference in 32 API cases. The full behavior matrix is in
-[docs/TESTING.md](docs/TESTING.md).
+The behavior matrix is in [docs/TESTING.md](docs/TESTING.md).
 
 ## Architecture
 

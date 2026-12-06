@@ -14,8 +14,6 @@ Before dispatching:
 4. Run `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`,
    `cargo test`, and `cargo test --test integration -- --ignored --test-threads=1`.
 5. Run `make e2e` with a local MariaDB.
-6. Confirm `tools/differential.py` still matches the Python baseline when a
-   Python deployment is available.
 
 The workflow does not bump versions or push commits. It publishes the exact
 binary built from the dispatched commit.

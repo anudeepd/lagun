@@ -40,6 +40,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Python packaging, `uv`, Ruff, pytest, and the `lagun` Python package.
 - The embedded Python LDAPGate middleware.
+- The Python differential harness and Python third-party notice generator.
+  The notice check now runs on Node beside the frontend build.
 
 ### Frontend
 

@@ -26,7 +26,7 @@ clippy:
 	cargo clippy --all-targets -- -D warnings
 
 licenses:
-	python3 scripts/generate-third-party-licenses.py
+	node scripts/generate-third-party-licenses.mjs
 
 e2e: release
 	./scripts/e2e-mysql.sh start

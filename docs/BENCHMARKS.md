@@ -2,8 +2,9 @@
 
 Hardware: Apple Mac mini, Apple M6, 12 cores, macOS 27.2.1. Database: local
 MariaDB 13.0.2. Load generator: `oha` 1.17 on the same host. The Python baseline
-is the `main` branch running under its own virtualenv, with the same MariaDB and
-an equivalent SQLite store. Each server was warmed with 20 requests before a
+is the pre-rewrite server running under its own virtualenv, with the same
+MariaDB and an equivalent SQLite store. It is historical comparison data; this
+branch builds and runs only the Rust server. Each server was warmed with 20 requests before a
 run.
 
 Raw output is in `docs/bench/`. The commands were:
@@ -63,9 +64,8 @@ limiter is MariaDB's row read and the formatter, not the HTTP client.
 ## What else the numbers could measure
 
 - `oha` counts every HTTP 200 as a success. The query case could have measured
-  200 responses that carried an `error` field. It did not: the differential
-  harness compares the body of the same `SELECT 1` request against Python, and
-  the integration test asserts the returned row.
+  200 responses that carried an `error` field. It did not: the integration test
+  asserts the returned row, and the benchmark used the same request body.
 - The metadata case reads one saved session. A large inventory would move the
   limiter to JSON serialization and SQLite rows, not the HTTP stack.
 - The health case has no database or disk work. It is a ceiling, not a typical

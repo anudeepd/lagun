@@ -58,7 +58,7 @@ jobs:
 
       - name: Third-party notices are current
         working-directory: .
-        run: python3 scripts/generate-third-party-licenses.py --check
+        run: node scripts/generate-third-party-licenses.mjs --check
 
   e2e:
     name: Browser end-to-end tests

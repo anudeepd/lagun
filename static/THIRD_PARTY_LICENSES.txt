@@ -1,15 +1,15 @@
 Third-party software bundled with Lagun
 =======================================
 
-Lagun itself is MIT licensed (see LICENSE). The published wheel ships a
-pre-built JavaScript bundle in static/assets/, and the notices below
+Lagun itself is MIT licensed (see LICENSE). The release binary embeds a
+pre-built JavaScript bundle from static/assets/, and the notices below
 cover every third-party package that bundle is built from.
 
 How this file is generated
 --------------------------
 Do not edit it by hand; it is overwritten. Regenerate it with
 
-    make licenses            # or: python3 scripts/generate-third-party-licenses.py
+    make licenses            # or: node scripts/generate-third-party-licenses.mjs
 
 from a checkout whose frontend/node_modules is installed
 (`cd frontend && npm ci`). The package set is the *production dependency
