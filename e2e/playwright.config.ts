@@ -1,5 +1,8 @@
 import { defineConfig, devices } from '@playwright/test'
 
+const lagunBin = process.env.LAGUN_BIN ?? './target/release/lagun'
+const profileFile = process.env.LLVM_PROFILE_FILE
+
 export default defineConfig({
   testDir: './tests',
   timeout: 30_000,
@@ -23,7 +26,7 @@ export default defineConfig({
     },
   ],
   webServer: {
-    command: './target/release/lagun serve --port 8080 --no-open',
+    command: `${lagunBin} serve --port 8080 --no-open`,
     port: 8080,
     reuseExistingServer: true,
     cwd: '..',
@@ -31,6 +34,7 @@ export default defineConfig({
       NODE_OPTIONS: '--no-warnings',
       LAGUN_DB: 'e2e/.lagun-e2e.db',
       LAGUN_DISABLE_KEYRING: '1',
+      ...(profileFile ? { LLVM_PROFILE_FILE: profileFile } : {}),
     },
   },
 })

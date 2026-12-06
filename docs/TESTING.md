@@ -9,7 +9,7 @@ in a browser and then read the same database through the API or the grid.
 | Command | Tests | What it proves |
 | --- | ---: | --- |
 | `cargo test` | 31 | Pure logic: SQL splitting, token analysis, AST fallback behavior, value formatting, Fernet/PBKDF2 compatibility, key sharing, config parsing. |
-| `cargo test --test integration -- --ignored` | 15 | Real server process plus MariaDB: API effects are read back from the database. |
+| `cargo test --test integration -- --ignored` | 17 | Real server process plus MariaDB: API effects are read back from the database. |
 | `make e2e` | 64 | Real browser journeys against the release binary and a private MariaDB. |
 
 `make e2e` starts its own MariaDB on port 3308 from `scripts/e2e-mysql.sh` so
@@ -40,6 +40,10 @@ the sidebar only sees schemas the tests create. Integration tests use
   on a raw BEGIN, concurrent requests on different databases.
 - Scoped connections: AST-only schema references, aliases that look like a
   schema, malformed SQL fallback, and executable comments.
+- Script validation rejects malformed request shapes, oversized statements,
+  unsupported SQL, missing WHERE clauses, non-transactional tables, and
+  out-of-scope targets. Export validation rejects bad formats, CSV options,
+  raw SQL, and multipart requests.
 - Cancellation of a running `SLEEP` query and pool recovery afterward.
 - Cell update, row update, insert, delete, and their database effects.
 - CSV preview and apply, SQL dump preview and apply, delete+insert export.
@@ -64,18 +68,17 @@ The script enforces 100% line and branch coverage across every runtime source
 file. The current run is 100% lines, 100% branches, 99.92% statements, and
 99.45% functions.
 
-Rust coverage, including the live integration suite:
+Rust coverage, including live integration and Playwright backend paths:
 
 ```bash
-cargo llvm-cov clean --workspace
-cargo llvm-cov --no-report --lib
-cargo llvm-cov --no-report --test integration -- --ignored --test-threads=1
-cargo llvm-cov report --summary-only
+./scripts/rust-coverage.sh
 ```
 
-The current run is 67.18% lines, 64.20% functions, and 66.38% regions. Browser
-end-to-end coverage is separate and is not included in that number because the
-e2e suite runs the release binary without instrumentation.
+The script runs nightly branch instrumentation for unit and integration tests,
+then starts an instrumented release server for the Playwright suite. It writes
+`coverage/rust-summary.txt` and `coverage/rust.lcov`. It needs the nightly
+toolchain, `cargo-llvm-cov`, MariaDB, and installed frontend/e2e dependencies.
+The current combined run is 65.68% lines, 51.72% branches, and 65.98% functions.
 
 ## Running the full check
 

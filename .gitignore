@@ -11,6 +11,7 @@ frontend/dist/
 frontend/test-results/
 
 # Coverage
+*.profraw
 /coverage/
 
 # E2E

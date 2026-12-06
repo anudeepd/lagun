@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# Combined Rust coverage: unit, live integration, and Playwright backend paths.
+#
+# Requires the nightly toolchain, cargo-llvm-cov, a local MariaDB, and installed
+# frontend/e2e dependencies. Writes a text summary and coverage/rust.lcov.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+TARGET="$ROOT/target/llvm-cov-target"
+SYSROOT="$(rustc +nightly --print sysroot)"
+LLVM_BIN="$SYSROOT/lib/rustlib/$(rustc +nightly -vV | sed -n 's/^host: //p')/bin"
+SERVER_PID=""
+
+stop_services() {
+  if [[ -n "$SERVER_PID" ]] && kill -0 "$SERVER_PID" 2>/dev/null; then
+    kill -TERM "$SERVER_PID" 2>/dev/null || true
+    for _ in {1..100}; do
+      kill -0 "$SERVER_PID" 2>/dev/null || break
+      sleep 0.1
+    done
+    kill -KILL "$SERVER_PID" 2>/dev/null || true
+  fi
+  "$ROOT/scripts/e2e-mysql.sh" stop >/dev/null 2>&1 || true
+}
+trap stop_services EXIT
+
+cargo +nightly llvm-cov clean --workspace
+cargo +nightly llvm-cov --branch --no-report --lib
+cargo +nightly llvm-cov --branch --no-report --test integration -- --ignored --test-threads=1
+
+RUSTFLAGS='-Cinstrument-coverage -Zcoverage-options=branch --cfg=coverage --cfg=coverage_nightly' \
+  CARGO_TARGET_DIR="$TARGET" cargo +nightly build --release --bin lagun
+
+if lsof -nP -iTCP:8080 -sTCP:LISTEN >/dev/null 2>&1; then
+  echo "error: port 8080 is already in use" >&2
+  exit 1
+fi
+
+rm -f e2e/.lagun-e2e.db e2e/.lagun-e2e.db-wal e2e/.lagun-e2e.db-shm
+rm -f "$TARGET"/e2e-*.profraw
+
+"$ROOT/scripts/e2e-mysql.sh" start
+LLVM_PROFILE_FILE="$TARGET/e2e-%p.profraw" \
+  LAGUN_DB=e2e/.lagun-e2e.db \
+  LAGUN_DISABLE_KEYRING=1 \
+  "$TARGET/release/lagun" serve --port 8080 --no-open \
+  >"$TARGET/e2e-server.log" 2>&1 &
+SERVER_PID=$!
+
+for _ in {1..200}; do
+  if curl -sf http://127.0.0.1:8080/healthz >/dev/null; then break; fi
+  sleep 0.1
+done
+if ! curl -sf http://127.0.0.1:8080/healthz >/dev/null; then
+  echo "error: coverage server did not become ready; see $TARGET/e2e-server.log" >&2
+  exit 1
+fi
+
+E2E_STATUS=0
+(
+  cd e2e
+  E2E_MYSQL_PORT=3308 npx playwright test --reporter=line
+) || E2E_STATUS=$?
+
+kill -TERM "$SERVER_PID"
+for _ in {1..200}; do
+  kill -0 "$SERVER_PID" 2>/dev/null || break
+  sleep 0.1
+done
+wait "$SERVER_PID" 2>/dev/null || true
+SERVER_PID=""
+"$ROOT/scripts/e2e-mysql.sh" stop >/dev/null 2>&1
+
+PROFILES=()
+while IFS= read -r profile; do PROFILES+=("$profile"); done < <(
+  find "$TARGET" -maxdepth 1 -name '*.profraw' -size +0c
+)
+if [[ "${#PROFILES[@]}" -eq 0 ]]; then
+  echo "error: no coverage profiles were produced" >&2
+  exit 1
+fi
+"$LLVM_BIN/llvm-profdata" merge -sparse "${PROFILES[@]}" -o "$TARGET/combined.profdata"
+
+OBJECTS=()
+while IFS= read -r object; do OBJECTS+=("$object"); done < <(
+  find "$TARGET/debug/build/lagun" -path '*/out/*' -type f -perm -111 \
+    \( -name 'lagun*' -o -name 'integration*' \) 2>/dev/null
+  find "$TARGET/debug/deps" -maxdepth 1 -type f -perm -111 \
+    \( -name 'lagun-*' -o -name 'integration-*' \) 2>/dev/null
+  [[ -f "$TARGET/debug/lagun" ]] && printf '%s\n' "$TARGET/debug/lagun"
+  [[ -f "$TARGET/release/lagun" ]] && printf '%s\n' "$TARGET/release/lagun"
+)
+if [[ "${#OBJECTS[@]}" -eq 0 ]]; then
+  echo "error: no instrumented binaries were found" >&2
+  exit 1
+fi
+
+ARGS=()
+for object in "${OBJECTS[@]}"; do ARGS+=(-object "$object"); done
+IGNORE='(^|/)(\.cargo|\.rustup|rustc|tests|target)/'
+mkdir -p coverage
+"$LLVM_BIN/llvm-cov" report "${ARGS[@]}" \
+  -instr-profile="$TARGET/combined.profdata" \
+  -ignore-filename-regex="$IGNORE" \
+  -show-branch-summary | tee coverage/rust-summary.txt
+"$LLVM_BIN/llvm-cov" export "${ARGS[@]}" \
+  -instr-profile="$TARGET/combined.profdata" \
+  -ignore-filename-regex="$IGNORE" \
+  -format=lcov > coverage/rust.lcov
+echo "wrote coverage/rust-summary.txt and coverage/rust.lcov"
+exit "$E2E_STATUS"

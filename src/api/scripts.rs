@@ -855,7 +855,6 @@ fn validate_statements(statements: &[String], state: &AppState) -> ScriptQueryVa
             );
         }
         let unwrapped = crate::sql::unwrap_executable_comments(statement);
-        let upper = unwrapped.to_ascii_uppercase();
         let kind = crate::sql::statement_kind(&unwrapped).unwrap_or_default();
         if !WRITE_KINDS.contains(&kind.as_str()) {
             return rejected(
@@ -894,7 +893,7 @@ fn validate_statements(statements: &[String], state: &AppState) -> ScriptQueryVa
                 ),
             );
         }
-        if upper.contains("/*!")
+        if statement.contains("/*!")
             || keywords.iter().any(|word| {
                 matches!(
                     word.as_str(),

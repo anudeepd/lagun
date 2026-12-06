@@ -1224,6 +1224,539 @@ CALL `{database}`.add_item()"
         .await;
 }
 
+async fn script_json(
+    server: &TestServer,
+    session: &str,
+    endpoint: &str,
+    body: Value,
+) -> (u16, Value) {
+    let path = if endpoint.is_empty() {
+        format!("{}/api/v1/sessions/{session}/query/script", server.base)
+    } else {
+        format!(
+            "{}/api/v1/sessions/{session}/query/script/{endpoint}",
+            server.base
+        )
+    };
+    let response = server
+        .client()
+        .post(path)
+        .json(&body)
+        .send()
+        .await
+        .expect("script request");
+    let status = response.status().as_u16();
+    let body = response.json().await.unwrap_or(Value::Null);
+    (status, body)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires MariaDB on 127.0.0.1:3307"]
+async fn script_validation_reports_request_and_statement_errors() {
+    require_mysql();
+    let server = TestServer::start_with(
+        None,
+        &[],
+        None,
+        &[
+            ("LAGUN_BULK_MAX_STATEMENTS", "2"),
+            ("LAGUN_BULK_MAX_STATEMENT_BYTES", "200"),
+            ("LAGUN_BULK_MAX_BODY_BYTES", "4096"),
+        ],
+    )
+    .await;
+    let database = database_name("lagun_script_errors");
+    let outside = database_name("lagun_script_outside");
+    let admin = server.create_session("dev").await;
+    server
+        .execute(&admin, &format!("CREATE DATABASE `{database}`"))
+        .await;
+    server
+        .execute(&admin, &format!("CREATE DATABASE `{outside}`"))
+        .await;
+    server
+        .execute(
+            &admin,
+            &format!("CREATE TABLE `{database}`.items (id INT PRIMARY KEY, name VARCHAR(50)) ENGINE=InnoDB"),
+        )
+        .await;
+    server
+        .execute(
+            &admin,
+            &format!("CREATE TABLE `{database}`.legacy (id INT PRIMARY KEY) ENGINE=MyISAM"),
+        )
+        .await;
+    server
+        .execute(
+            &admin,
+            &format!("CREATE TABLE `{outside}`.hidden (id INT PRIMARY KEY)"),
+        )
+        .await;
+    let session = server.create_session(&database).await;
+
+    let valid = format!("INSERT INTO `{database}`.items (name) VALUES ('one')");
+    let missing_where = format!("UPDATE `{database}`.items SET name='two'");
+    let cases: Vec<(&str, Value, u16, Option<&str>)> = vec![
+        (
+            "validate",
+            json!({"execution_id": "v-mode", "mode": "batch", "sql": valid}),
+            422,
+            None,
+        ),
+        (
+            "validate",
+            json!({"execution_id": "v-both", "sql": valid, "statements": [valid]}),
+            200,
+            Some("INVALID_REQUEST"),
+        ),
+        (
+            "validate",
+            json!({"execution_id": "v-none"}),
+            200,
+            Some("INVALID_REQUEST"),
+        ),
+        (
+            "validate",
+            json!({"execution_id": "v-empty", "sql": ";;"}),
+            200,
+            Some("EMPTY_SCRIPT"),
+        ),
+        (
+            "validate",
+            json!({"execution_id": "v-many", "statements": [valid, valid, valid]}),
+            200,
+            Some("TOO_MANY_STATEMENTS"),
+        ),
+        (
+            "validate",
+            json!({
+                "execution_id": "v-large",
+                "statements": [format!("INSERT INTO `{database}`.items (name) VALUES ('{}')", "x".repeat(300))]
+            }),
+            200,
+            Some("STATEMENT_TOO_LARGE"),
+        ),
+        (
+            "validate",
+            json!({"execution_id": "v-select", "sql": "SELECT 1"}),
+            200,
+            Some("UNSUPPORTED_STATEMENT"),
+        ),
+        (
+            "validate",
+            json!({"execution_id": "v-insert-set", "sql": format!("INSERT INTO `{database}`.items SET name='x'")}),
+            200,
+            Some("UNSUPPORTED_INSERT"),
+        ),
+        (
+            "validate",
+            json!({"execution_id": "v-executable", "sql": format!("/*!50000 INSERT INTO `{database}`.items (name) VALUES ('x') */")}),
+            200,
+            Some("UNSUPPORTED_STATEMENT"),
+        ),
+        (
+            "validate",
+            json!({"execution_id": "v-where", "sql": missing_where}),
+            200,
+            Some("MISSING_WHERE"),
+        ),
+        (
+            "validate",
+            json!({"execution_id": "v-target", "sql": "UPDATE"}),
+            200,
+            Some("UNSUPPORTED_STATEMENT"),
+        ),
+        (
+            "validate",
+            json!({"execution_id": "v-legacy", "sql": format!("INSERT INTO `{database}`.legacy (id) VALUES (1)")}),
+            200,
+            Some("NONTRANSACTIONAL_TABLE"),
+        ),
+        (
+            "",
+            json!({"execution_id": "e-mode", "mode": "batch", "sql": valid}),
+            422,
+            None,
+        ),
+        (
+            "",
+            json!({"execution_id": "e-both", "sql": valid, "statements": [valid]}),
+            200,
+            Some("INVALID_REQUEST"),
+        ),
+        (
+            "",
+            json!({"execution_id": "e-none"}),
+            200,
+            Some("INVALID_REQUEST"),
+        ),
+        (
+            "",
+            json!({"execution_id": "e-empty", "sql": ";;"}),
+            200,
+            Some("EMPTY_SCRIPT"),
+        ),
+        (
+            "",
+            json!({"execution_id": "e-many", "statements": [valid, valid, valid]}),
+            200,
+            Some("TOO_MANY_STATEMENTS"),
+        ),
+        (
+            "",
+            json!({"execution_id": "e-select", "sql": "SELECT 1"}),
+            200,
+            Some("UNSUPPORTED_STATEMENT"),
+        ),
+        (
+            "",
+            json!({"execution_id": "e-where", "sql": missing_where}),
+            200,
+            Some("MISSING_WHERE"),
+        ),
+        (
+            "",
+            json!({"execution_id": "e-legacy", "sql": format!("INSERT INTO `{database}`.legacy (id) VALUES (1)")}),
+            200,
+            Some("NONTRANSACTIONAL_TABLE"),
+        ),
+    ];
+    for (endpoint, body, status, code) in cases {
+        let (actual_status, response) =
+            script_json(&server, &session, endpoint, body.clone()).await;
+        assert_eq!(actual_status, status, "{endpoint} {body}: {response}");
+        if let Some(code) = code {
+            assert_eq!(response["ok"], false, "{endpoint} {body}: {response}");
+            assert_eq!(
+                response["error"]["code"], code,
+                "{endpoint} {body}: {response}"
+            );
+        }
+    }
+
+    let no_database = server
+        .client()
+        .post(format!("{}/api/v1/sessions", server.base))
+        .json(&json!({
+            "name": format!("no-db-{}", uuid::Uuid::new_v4()),
+            "host": MYSQL_HOST,
+            "port": MYSQL_PORT,
+            "username": MYSQL_USER,
+            "password": MYSQL_PASSWORD,
+        }))
+        .send()
+        .await
+        .expect("create no-db session")
+        .json::<Value>()
+        .await
+        .expect("no-db json");
+    let no_database = no_database["id"].as_str().expect("no-db id");
+    let (_, response) = script_json(
+        &server,
+        no_database,
+        "validate",
+        json!({"execution_id": "v-no-db", "sql": "INSERT INTO items (name) VALUES ('x')"}),
+    )
+    .await;
+    assert_eq!(
+        response["error"]["code"], "NO_DATABASE_SELECTED",
+        "{response}"
+    );
+
+    let scoped = server
+        .client()
+        .post(format!("{}/api/v1/sessions", server.base))
+        .json(&json!({
+            "name": format!("script-scope-{}", uuid::Uuid::new_v4()),
+            "host": MYSQL_HOST,
+            "port": MYSQL_PORT,
+            "username": MYSQL_USER,
+            "password": MYSQL_PASSWORD,
+            "default_db": database,
+            "selected_databases": [database],
+        }))
+        .send()
+        .await
+        .expect("create scoped session")
+        .json::<Value>()
+        .await
+        .expect("scoped json");
+    let scoped = scoped["id"].as_str().expect("scoped id");
+    let (_, response) = script_json(
+        &server,
+        scoped,
+        "validate",
+        json!({"execution_id": "v-scope", "sql": format!("INSERT INTO `{outside}`.hidden (id) VALUES (1)")}),
+    )
+    .await;
+    assert_eq!(
+        response["error"]["code"], "OUT_OF_SCOPE_DATABASE",
+        "{response}"
+    );
+
+    let sequential = server
+        .client()
+        .post(format!(
+            "{}/api/v1/sessions/{session}/query/script/sequential",
+            server.base
+        ))
+        .json(&json!({"execution_id": "s-parse", "sql": "SELECT 'unterminated"}))
+        .send()
+        .await
+        .expect("sequential parse")
+        .json::<Value>()
+        .await
+        .expect("sequential parse json");
+    assert_eq!(sequential["ok"], false, "{sequential}");
+    assert!(sequential["error"].is_string(), "{sequential}");
+
+    let scoped_sequential = server
+        .client()
+        .post(format!(
+            "{}/api/v1/sessions/{scoped}/query/script/sequential",
+            server.base
+        ))
+        .json(
+            &json!({"execution_id": "s-scope", "sql": format!("SELECT * FROM `{outside}`.hidden")}),
+        )
+        .send()
+        .await
+        .expect("sequential scope")
+        .json::<Value>()
+        .await
+        .expect("sequential scope json");
+    assert_eq!(scoped_sequential["ok"], false, "{scoped_sequential}");
+    assert!(
+        scoped_sequential["error"]
+            .as_str()
+            .is_some_and(|error| error.contains(&outside)),
+        "{scoped_sequential}"
+    );
+
+    let kill = server
+        .client()
+        .delete(format!(
+            "{}/api/v1/sessions/{session}/query/script/no-such-execution",
+            server.base
+        ))
+        .send()
+        .await
+        .expect("kill missing script")
+        .json::<Value>()
+        .await
+        .expect("kill missing json");
+    assert_eq!(kill["ok"], false, "{kill}");
+
+    server
+        .execute(&admin, &format!("DROP DATABASE `{database}`"))
+        .await;
+    server
+        .execute(&admin, &format!("DROP DATABASE `{outside}`"))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires MariaDB on 127.0.0.1:3307"]
+async fn export_validation_reports_request_errors() {
+    require_mysql();
+    let server = TestServer::start(None, &[]).await;
+    let database = database_name("lagun_export_errors");
+    let outside = database_name("lagun_export_outside");
+    let admin = server.create_session("dev").await;
+    server
+        .execute(&admin, &format!("CREATE DATABASE `{database}`"))
+        .await;
+    server
+        .execute(&admin, &format!("CREATE DATABASE `{outside}`"))
+        .await;
+    server
+        .execute(
+            &admin,
+            &format!("CREATE TABLE `{database}`.items (id INT PRIMARY KEY, name VARCHAR(30))"),
+        )
+        .await;
+    server
+        .execute(
+            &admin,
+            &format!("INSERT INTO `{database}`.items VALUES (1, 'one')"),
+        )
+        .await;
+    let session = server.create_session(&database).await;
+    let client = server.client();
+    let url = format!("{}/api/v1/sessions/{session}/export", server.base);
+
+    let invalid = [
+        (
+            "format",
+            json!({"database": database, "table": "items", "format": "xml"}),
+        ),
+        (
+            "batch_size",
+            json!({"database": database, "table": "items", "batch_size": 0}),
+        ),
+        (
+            "batch_size",
+            json!({"database": database, "table": "items", "batch_size": 10_001}),
+        ),
+        (
+            "insert_mode",
+            json!({"database": database, "table": "items", "insert_mode": "many"}),
+        ),
+        (
+            "csv_delimiter",
+            json!({"database": database, "table": "items", "format": "csv", "csv_delimiter": "ab"}),
+        ),
+        (
+            "csv_delimiter",
+            json!({"database": database, "table": "items", "format": "csv", "csv_delimiter": ""}),
+        ),
+        (
+            "csv_lineterminator",
+            json!({"database": database, "table": "items", "format": "csv", "csv_lineterminator": "x"}),
+        ),
+        (
+            "csv_delimiter",
+            json!({"database": database, "table": "items", "format": "csv", "csv_delimiter": ",", "csv_quotechar": ","}),
+        ),
+        (
+            "csv_escapechar",
+            json!({"database": database, "table": "items", "format": "csv", "csv_delimiter": ",", "csv_escapechar": ","}),
+        ),
+        (
+            "sql",
+            json!({"database": database, "sql": "SELECT * FROM items", "format": "delete"}),
+        ),
+        (
+            "pk_values",
+            json!({"database": database, "sql": "SELECT * FROM items", "pk_values": [{"id": 1}]}),
+        ),
+        (
+            "pk_values",
+            json!({"database": database, "table": "items", "pk_values": []}),
+        ),
+        (
+            "pk_values",
+            json!({"database": database, "table": "items", "pk_values": [{}]}),
+        ),
+    ];
+    for (field, body) in invalid {
+        let response = client
+            .post(&url)
+            .json(&body)
+            .send()
+            .await
+            .expect("invalid export");
+        assert_eq!(response.status().as_u16(), 422, "{field}: {body}");
+        let response = response.json::<Value>().await.expect("invalid export json");
+        assert!(
+            response["detail"].to_string().contains(field),
+            "{field}: {response}"
+        );
+    }
+
+    for body in [
+        json!({"database": database, "table": "items", "sql": "SELECT * FROM items"}),
+        json!({"database": database}),
+    ] {
+        let response = client
+            .post(&url)
+            .json(&body)
+            .send()
+            .await
+            .expect("bad export selection");
+        assert_eq!(response.status().as_u16(), 400, "{body}");
+    }
+
+    for sql in [
+        "SELECT * FROM items; SELECT 1",
+        "UPDATE items SET name='x'",
+        "SELECT * FROM items INTO OUTFILE '/tmp/leak'",
+        "SELECT LOAD_FILE('/etc/passwd')",
+        "SELECT SLEEP(1)",
+        "/*!50000 SELECT * FROM items */",
+    ] {
+        let response = client
+            .post(&url)
+            .json(&json!({"database": database, "sql": sql}))
+            .send()
+            .await
+            .expect("bad raw export");
+        assert_eq!(response.status().as_u16(), 400, "{sql}");
+    }
+
+    let scoped = client
+        .post(format!("{}/api/v1/sessions", server.base))
+        .json(&json!({
+            "name": format!("export-scope-{}", uuid::Uuid::new_v4()),
+            "host": MYSQL_HOST,
+            "port": MYSQL_PORT,
+            "username": MYSQL_USER,
+            "password": MYSQL_PASSWORD,
+            "default_db": database,
+            "selected_databases": [database],
+        }))
+        .send()
+        .await
+        .expect("create export scope session")
+        .json::<Value>()
+        .await
+        .expect("export scope json");
+    let scoped = scoped["id"].as_str().expect("export scope id");
+    let response = client
+        .post(format!("{}/api/v1/sessions/{scoped}/export", server.base))
+        .json(&json!({"database": outside, "table": "items"}))
+        .send()
+        .await
+        .expect("scoped export");
+    assert_eq!(response.status().as_u16(), 403, "scoped export");
+
+    let download = format!("{}/api/v1/sessions/{session}/export/download", server.base);
+    let response = client
+        .post(&download)
+        .multipart(reqwest::multipart::Form::new().text("other", "x"))
+        .send()
+        .await
+        .expect("empty download");
+    assert_eq!(response.status().as_u16(), 422, "empty download");
+    let response = client
+        .post(&download)
+        .multipart(reqwest::multipart::Form::new().text("config", "{"))
+        .send()
+        .await
+        .expect("bad download json");
+    assert_eq!(response.status().as_u16(), 422, "bad download json");
+    let response = client
+        .post(&download)
+        .multipart(reqwest::multipart::Form::new().text(
+            "config",
+            json!({"database": database, "table": "items", "format": "csv"}).to_string(),
+        ))
+        .send()
+        .await
+        .expect("good download");
+    assert_eq!(response.status().as_u16(), 200, "good download");
+
+    let valid = client
+        .post(&url)
+        .json(&json!({
+            "database": database,
+            "table": "items",
+            "format": "csv",
+            "csv_encoding": "utf-8-sig"
+        }))
+        .send()
+        .await
+        .expect("valid export");
+    assert_eq!(valid.status().as_u16(), 200, "valid export");
+
+    server
+        .execute(&admin, &format!("DROP DATABASE `{database}`"))
+        .await;
+    server
+        .execute(&admin, &format!("DROP DATABASE `{outside}`"))
+        .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires MariaDB on 127.0.0.1:3307"]
 async fn import_csv_and_dump_change_rows_and_export_reflects_them() {
