@@ -8,7 +8,7 @@ const TARGET_VERBS: [&str; 10] = [
     "INSERT", "UPDATE", "DELETE", "REPLACE", "MERGE", "CREATE", "DROP", "ALTER", "TRUNCATE",
     "RENAME",
 ];
-const TABLE_REF_KEYWORDS: [&str; 19] = [
+const TABLE_REF_KEYWORDS: [&str; 20] = [
     "FROM",
     "JOIN",
     "FROM",
@@ -28,6 +28,7 @@ const TABLE_REF_KEYWORDS: [&str; 19] = [
     "ON",
     "LIKE",
     "REFERENCES",
+    "USING",
 ];
 const INDEX_STATEMENT_WORDS: [&str; 2] = ["DROP", "CREATE"];
 const EXEMPT_SCHEMAS: [&str; 3] = ["information_schema", "performance_schema", "sys"];
@@ -688,6 +689,16 @@ pub fn target_database(statement: &str) -> Option<String> {
 }
 
 pub fn referenced_schemas(statement: &str) -> BTreeSet<String> {
+    let mut schemas = token_referenced_schemas(statement);
+    if let Some(from_ast) = super::ast::referenced_schemas(statement) {
+        schemas.extend(from_ast);
+    }
+    schemas
+}
+
+/// Schema references the token scanner can prove without a grammar parser.
+/// Kept separate so tests can assert that AST enrichment never drops one.
+pub(crate) fn token_referenced_schemas(statement: &str) -> BTreeSet<String> {
     let unwrapped = unwrap_executable_comments(statement);
     let tokens = tokenize(&unwrapped);
     let mut schemas = BTreeSet::new();
@@ -707,6 +718,13 @@ pub fn referenced_schemas(statement: &str) -> BTreeSet<String> {
             {
                 schemas.insert(next.text.clone());
             }
+            continue;
+        }
+        if index == 0
+            && (token.is_word("DESCRIBE") || token.is_word("DESC") || token.is_word("EXPLAIN"))
+            && let Some((Some(schema), _, _)) = parse_ref(&tokens, index + 1)
+        {
+            schemas.insert(schema);
             continue;
         }
         let upper = token.text.to_ascii_uppercase();
@@ -880,6 +898,12 @@ mod tests {
         let schemas = referenced_schemas(
             "CREATE TABLE t (id INT, FOREIGN KEY (id) REFERENCES other_db.source(id))",
         );
+        assert!(schemas.contains("other_db"), "{schemas:?}");
+        let schemas = referenced_schemas(
+            "DELETE FROM items USING items JOIN other_db.audit ON items.id = audit.id",
+        );
+        assert!(schemas.contains("other_db"), "{schemas:?}");
+        let schemas = referenced_schemas("DESCRIBE other_db.t");
         assert!(schemas.contains("other_db"), "{schemas:?}");
         let schemas = referenced_schemas("SELECT 1--(SELECT COUNT(*) FROM other_db.users)");
         assert!(schemas.contains("other_db"), "{schemas:?}");

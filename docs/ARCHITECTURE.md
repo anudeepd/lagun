@@ -16,7 +16,7 @@ metadata file and the MySQL servers users connect to.
 | `src/db/exec.rs` | Statement execution, timeouts, error formatting |
 | `src/db/value.rs` | MySQL value to JSON and SQL literal formatting |
 | `src/db/row_key.rs` | Choosing the columns that identify one row |
-| `src/sql/` | Statement splitting and token-based analysis |
+| `src/sql/` | Statement splitting, token analysis, and opportunistic AST schema checks |
 | `src/store.rs` | SQLite schema, migrations, sessions, audit, admin queries |
 | `src/crypto.rs` | Fernet compatibility and PBKDF2 for backups |
 | `src/auth.rs` | Trusted-proxy identity and LDAP policy mutation |
@@ -60,6 +60,21 @@ metadata file and the MySQL servers users connect to.
   `LAGUN_IMPORT_MAX_BATCH_BYTES`; a dump is split before execution.
 - Audit writes go to a bounded channel. A full queue drops records and logs,
   so auditing never blocks or fails a data request.
+
+## SQL scope analysis
+
+Statement splitting and classification stay on the token scanner, which accepts
+MySQL executable comments, dump directives, and `DELIMITER` procedure bodies.
+When a connection has an allowed-database scope, `referenced_schemas` also
+tries a MySQL-dialect `sqlparser` pass for table relations the token scanner can
+miss, such as `DELETE ... USING` sources, `DESCRIBE` targets, and CTE bodies.
+The AST result is unioned with the token result, never substituted for it.
+
+Parsing is bounded to statements of 16 KiB or less. A syntax error, a size
+overflow, or a parser panic returns the token result, so a grammar gap cannot
+reject a valid dump or bypass the fallback scanner. The token scanner also has
+its own rules for `USING` and `DESCRIBE`, so known constructs stay covered when
+the grammar cannot parse the statement.
 
 ## Multiple result sets
 

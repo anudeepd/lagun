@@ -19,6 +19,7 @@ bytes = "1"
 http = "1"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "sqlite", "macros", "chrono", "json"] }
 mysql_async = { version = "0.37", default-features = false, features = ["default-rustls"] }
+sqlparser = { version = "0.62", features = ["visitor"] }
 fernet = { version = "0.2", default-features = false, features = ["rustcrypto"] }
 base64 = "0.22"
 sha2 = "0.10"
@@ -64,6 +65,9 @@ lto = "fat"
 codegen-units = 1
 strip = "symbols"
 debug = 1
+
+[profile.release.package.sqlparser]
+opt-level = "s"
 
 [profile.bench]
 opt-level = 3

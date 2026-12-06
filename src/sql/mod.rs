@@ -7,6 +7,7 @@
 pub mod split;
 
 mod analysis;
+mod ast;
 
 pub use analysis::{
     AnalysisToken, TokenKind, add_row_limit, is_exempt_schema, is_result_producing,

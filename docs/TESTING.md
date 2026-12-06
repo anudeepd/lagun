@@ -8,8 +8,8 @@ in a browser and then read the same database through the API or the grid.
 
 | Command | Tests | What it proves |
 | --- | ---: | --- |
-| `cargo test` | 22 | Pure logic: SQL splitting, analysis, value formatting, Fernet/PBKDF2 compatibility, key sharing, config parsing. |
-| `cargo test --test integration -- --ignored` | 14 | Real server process plus MariaDB: API effects are read back from the database. |
+| `cargo test` | 31 | Pure logic: SQL splitting, token analysis, AST fallback behavior, value formatting, Fernet/PBKDF2 compatibility, key sharing, config parsing. |
+| `cargo test --test integration -- --ignored` | 15 | Real server process plus MariaDB: API effects are read back from the database. |
 | `make e2e` | 64 | Real browser journeys against the release binary and a private MariaDB. |
 | `python3 tools/differential.py` | 32 | The same HTTP requests return the same normalized result as the Python server. |
 

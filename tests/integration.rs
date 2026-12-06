@@ -1611,6 +1611,122 @@ async fn cancelling_a_queued_query_returns_without_waiting_for_the_pool() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires MariaDB on 127.0.0.1:3307"]
+async fn scoped_connections_check_ast_table_references_and_fall_back_safely() {
+    require_mysql();
+    let server = TestServer::start(None, &[]).await;
+    let allowed = database_name("lagun_scope_allowed");
+    let outside = database_name("lagun_scope_outside");
+    let admin = server.create_session("dev").await;
+    server
+        .execute(&admin, &format!("CREATE DATABASE `{allowed}`"))
+        .await;
+    server
+        .execute(&admin, &format!("CREATE DATABASE `{outside}`"))
+        .await;
+    server
+        .execute(
+            &admin,
+            &format!("CREATE TABLE `{allowed}`.items (id INT PRIMARY KEY)"),
+        )
+        .await;
+    server
+        .execute(
+            &admin,
+            &format!("CREATE TABLE `{outside}`.audit (id INT PRIMARY KEY)"),
+        )
+        .await;
+    server
+        .execute(&admin, &format!("INSERT INTO `{allowed}`.items VALUES (1)"))
+        .await;
+    server
+        .execute(&admin, &format!("INSERT INTO `{outside}`.audit VALUES (1)"))
+        .await;
+
+    let scoped = server
+        .client()
+        .post(format!("{}/api/v1/sessions", server.base))
+        .json(&json!({
+            "name": format!("scoped-{}", uuid::Uuid::new_v4()),
+            "host": MYSQL_HOST,
+            "port": MYSQL_PORT,
+            "username": MYSQL_USER,
+            "password": MYSQL_PASSWORD,
+            "default_db": allowed,
+            "selected_databases": [allowed],
+        }))
+        .send()
+        .await
+        .expect("create scoped session")
+        .json::<Value>()
+        .await
+        .expect("scoped session json");
+    let session = scoped["id"].as_str().expect("scoped session id");
+
+    let run = |sql: String| {
+        let client = server.client();
+        let url = format!("{}/api/v1/sessions/{session}/query", server.base);
+        async move {
+            let response = client
+                .post(url)
+                .json(&json!({ "sql": sql }))
+                .send()
+                .await
+                .expect("scoped query");
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            (status, body)
+        }
+    };
+
+    let (status, body) = run("SELECT COUNT(*) FROM items".to_string()).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("[[1]]"), "{body}");
+
+    // An alias is not a schema; it must not be rejected as one.
+    let (status, body) = run("SELECT * FROM items AS items_outside".to_string()).await;
+    assert_eq!(status, 200, "{body}");
+
+    // The token scanner never had a rule for a DESCRIBE target
+    // ("DESCRIBE outside.audit"); the AST pass adds it.
+    let (status, body) = run(format!("DESCRIBE `{outside}`.audit")).await;
+    assert_eq!(status, 403, "{body}");
+    assert!(body.contains(&outside), "{body}");
+
+    // `USING` is a join source and was outside the token scanner's table
+    // keywords. The AST pass finds it.
+    let (status, body) = run(format!(
+        "DELETE FROM items USING items JOIN `{outside}`.audit ON items.id = audit.id"
+    ))
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert!(body.contains(&outside), "{body}");
+
+    // A statement the grammar rejects still gets the token scanner's
+    // conservative answer, so malformed SQL cannot bypass the scope.
+    let (status, body) = run(format!("SELECT * FROM `{outside}`.audit WHERE (")).await;
+    assert_eq!(status, 403, "{body}");
+    assert!(body.contains(&outside), "{body}");
+
+    // Executable comments are unwrapped before the AST is consulted.
+    let (status, body) = run(format!("/*!50000 SELECT * FROM `{outside}`.audit */")).await;
+    assert_eq!(status, 403, "{body}");
+    assert!(body.contains(&outside), "{body}");
+
+    let _ = server
+        .client()
+        .delete(format!("{}/api/v1/sessions/{session}", server.base))
+        .send()
+        .await;
+    server
+        .execute(&admin, &format!("DROP DATABASE `{allowed}`"))
+        .await;
+    server
+        .execute(&admin, &format!("DROP DATABASE `{outside}`"))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires MariaDB on 127.0.0.1:3307"]
 async fn query_guardrails_reject_multi_statement_and_duplicate_execution_ids() {
     require_mysql();
     let server = TestServer::start(None, &[]).await;

@@ -21,6 +21,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   already splits scripts before sending them.
 - **Connection recovery.** A reused MySQL connection is pinged once per
   health-check interval and replaced once before a request fails.
+- **Stricter database scope checks.** Scoped connections now use a bounded
+  MySQL grammar pass to find table references the token scanner can miss, such
+  as `DELETE ... USING` sources, `DESCRIBE` targets, and CTE bodies. Parse
+  failures fall back to the token scanner, so dumps and executable comments
+  keep working.
 - **Query execution hardening.** Sequential scripts now return every result set
   from `CALL` and dynamic `EXECUTE`, cancellation works while a query is queued
   for a pooled connection, and transaction state comes from the server status

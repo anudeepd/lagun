@@ -19,7 +19,7 @@ bounded MySQL pools, streaming import and export, and no Python runtime.
 - **Large write scripts** with validation, one transaction, and rollback
 - **Query history, bookmarks, and workspace presence**
 - **LDAP/AD authentication** through [LDAPGate](https://github.com/anudeepd/ldapgate) in reverse-proxy mode
-- **One binary** with the SPA embedded, a 12 MB file on macOS and Linux
+- **One binary** with the SPA embedded, a 15 MB file on macOS and Linux
 
 ## Install
 
@@ -133,7 +133,7 @@ same MariaDB and SQLite data. Full method and raw JSON are in
 | Idle resident memory | 14.5 MB | 68 MB | 4.7x less |
 | Resident memory under query load | 51 MB | 110 MB | 2x less |
 | Startup to ready | 13 to 29 ms | 181 to 186 ms | about 10x |
-| Release binary | 12 MB | wheel plus Python runtime | |
+| Release binary | 15 MB | wheel plus Python runtime | |
 
 The health endpoint is the HTTP ceiling. The metadata endpoint is limited by the
 eight-connection SQLite pool, not by HTTP. The `SELECT 1` result is limited by
@@ -236,8 +236,8 @@ cd frontend && npm run dev          # Vite on :5173, proxying /api to :8000
 ### Tests
 
 ```bash
-cargo test                                  # 22 unit tests, no database needed
-cargo test --test integration -- --ignored  # 14 live API tests on real MariaDB
+cargo test                                  # 31 unit tests, no database needed
+cargo test --test integration -- --ignored  # 15 live API tests on real MariaDB
 make e2e                                    # 64 Playwright user journeys
 python3 tools/differential.py               # 32 API cases against a Python server
 ```
@@ -251,7 +251,7 @@ reports any response difference in 32 API cases. The full behavior matrix is in
 
 - `src/api/` HTTP handlers, one module per feature
 - `src/db/` MySQL pools, execution, value formatting, row-key discovery
-- `src/sql/` statement splitting and token-based analysis
+- `src/sql/` statement splitting, token-based analysis, and opportunistic AST schema checks
 - `src/store.rs` SQLite schema, migrations, sessions, audit, admin queries
 - `src/state.rs` process state and per-session scope rules
 - `src/middleware.rs` auth, audit, security headers, cross-site checks
