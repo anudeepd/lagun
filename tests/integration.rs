@@ -2092,6 +2092,84 @@ async fn row_write_database_faults_are_reported() {
 #[cfg(feature = "test-faults")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires MariaDB on 127.0.0.1:3307"]
+async fn cancelling_a_script_before_it_starts_reports_cancellation() {
+    require_mysql();
+    let server = TestServer::start_with(
+        None,
+        &[],
+        None,
+        &[
+            ("LAGUN_TEST_SCRIPT_BEGIN_DELAY_MS", "500"),
+            ("LAGUN_BULK_MAX_RUNTIME_SECONDS", "10"),
+        ],
+    )
+    .await;
+    let database = database_name("lagun_script_prestart");
+    let session = server.create_session("dev").await;
+    server
+        .execute(&session, &format!("CREATE DATABASE `{database}`"))
+        .await;
+    server
+        .execute(
+            &session,
+            &format!("CREATE TABLE `{database}`.items (id INT PRIMARY KEY)"),
+        )
+        .await;
+    let client = server.client();
+    for (endpoint, execution_id, sql) in [
+        (
+            "",
+            "prestart-bulk",
+            format!("INSERT INTO `{database}`.items VALUES (1)"),
+        ),
+        ("sequential", "prestart-sequential", "SELECT 1".to_string()),
+    ] {
+        let path = if endpoint.is_empty() {
+            format!("{}/api/v1/sessions/{session}/query/script", server.base)
+        } else {
+            format!(
+                "{}/api/v1/sessions/{session}/query/script/{endpoint}",
+                server.base
+            )
+        };
+        let task = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .post(path)
+                    .json(&json!({"execution_id": execution_id, "sql": sql}))
+                    .send()
+                    .await
+                    .expect("script request")
+                    .json::<Value>()
+                    .await
+                    .expect("script json")
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let kill = client
+            .delete(format!(
+                "{}/api/v1/sessions/{session}/query/script/{execution_id}",
+                server.base
+            ))
+            .send()
+            .await
+            .expect("cancel script")
+            .json::<Value>()
+            .await
+            .expect("cancel json");
+        assert_eq!(kill["ok"], true, "{endpoint}: {kill}");
+        let body = task.await.expect("join script");
+        assert_eq!(body["ok"], false, "{endpoint}: {body}");
+    }
+    server
+        .execute(&session, &format!("DROP DATABASE `{database}`"))
+        .await;
+}
+
+#[cfg(feature = "test-faults")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires MariaDB on 127.0.0.1:3307"]
 async fn script_cancellation_is_reported() {
     require_mysql();
     let server =

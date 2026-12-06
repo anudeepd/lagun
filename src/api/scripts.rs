@@ -100,6 +100,18 @@ pub async fn validate_script(
     Ok(Json(validation))
 }
 
+#[cfg(feature = "test-faults")]
+async fn injected_begin_pause() {
+    if let Ok(millis) = std::env::var("LAGUN_TEST_SCRIPT_BEGIN_DELAY_MS")
+        && let Ok(millis) = millis.parse::<u64>()
+    {
+        tokio::time::sleep(Duration::from_millis(millis)).await;
+    }
+}
+
+#[cfg(not(feature = "test-faults"))]
+async fn injected_begin_pause() {}
+
 pub async fn execute_script(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Identity>,
@@ -213,6 +225,7 @@ pub async fn execute_script(
             "bulk",
         )
         .map_err(|_| ApiError::conflict("Query execution ID is already active"))?;
+    injected_begin_pause().await;
     let guard = ScriptGuard {
         registry: state.queries.clone(),
         key,
@@ -518,6 +531,7 @@ pub async fn execute_sequential(
             "bulk",
         )
         .map_err(|_| ApiError::conflict("Query execution ID is already active"))?;
+    injected_begin_pause().await;
     let guard = ScriptGuard {
         registry: state.queries.clone(),
         key,

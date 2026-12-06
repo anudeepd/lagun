@@ -630,4 +630,50 @@ mod tests {
         assert_eq!(result.error.as_deref(), Some("boom"));
         assert_eq!(result.execution_id.as_deref(), Some("exec"));
     }
+    fn scoped_session(selected: &[&str]) -> crate::models::SessionRead {
+        crate::models::SessionRead {
+            id: "s".into(),
+            name: "s".into(),
+            host: "localhost".into(),
+            port: 3306,
+            username: "dev".into(),
+            default_db: Some("app".into()),
+            query_limit: 100,
+            ssl_enabled: false,
+            selected_databases: selected.iter().map(|value| value.to_string()).collect(),
+            managed_selected_databases: Vec::new(),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            managed: false,
+            is_default: false,
+        }
+    }
+
+    #[test]
+    fn statement_scope_covers_with_writes_and_unqualified_targets() {
+        let session = scoped_session(&["app"]);
+        assert!(enforce_statement_scope(&session, "SELECT 1", None).is_ok());
+        assert!(enforce_statement_scope(&session, "SELECT * FROM app.t", Some("app")).is_ok());
+        assert!(enforce_statement_scope(&session, "SELECT * FROM other.t", Some("app")).is_err());
+        assert!(
+            enforce_statement_scope(
+                &session,
+                "WITH x AS (SELECT 1) UPDATE app.t SET a=1",
+                Some("app")
+            )
+            .is_ok()
+        );
+        assert!(
+            enforce_statement_scope(
+                &session,
+                "WITH x AS (SELECT 1) UPDATE other.t SET a=1",
+                Some("app")
+            )
+            .is_err()
+        );
+        assert!(enforce_statement_scope(&session, "CALL app.proc()", Some("app")).is_err());
+        assert!(enforce_statement_scope(&session, "INSERT INTO t VALUES (1)", None).is_err());
+        assert!(enforce_statement_scope(&session, "INSERT INTO app.t VALUES (1)", None).is_ok());
+        assert!(enforce_statement_scope(&session, "CREATE TABLE app.t (id INT)", None).is_ok());
+    }
 }
