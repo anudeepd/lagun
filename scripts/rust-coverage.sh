@@ -26,11 +26,18 @@ stop_services() {
 trap stop_services EXIT
 
 cargo +nightly llvm-cov clean --workspace
+rm -rf "$TARGET/debug/build/lagun"
 cargo +nightly llvm-cov --branch --no-report --lib
 cargo +nightly llvm-cov --branch --no-report --test integration -- --ignored --test-threads=1
 
-RUSTFLAGS='-Cinstrument-coverage -Zcoverage-options=branch --cfg=coverage --cfg=coverage_nightly' \
-  CARGO_TARGET_DIR="$TARGET" cargo +nightly build --release --bin lagun
+SERVER_BIN="$(
+  find "$TARGET/debug/build/lagun" -path '*/out/*' -type f -perm -111 -name 'lagun' \
+    -print0 2>/dev/null | xargs -0 ls -t 2>/dev/null | head -n1
+)"
+if [[ -z "$SERVER_BIN" || ! -x "$SERVER_BIN" ]]; then
+  echo "error: no instrumented debug server binary was produced" >&2
+  exit 1
+fi
 
 if lsof -nP -iTCP:8080 -sTCP:LISTEN >/dev/null 2>&1; then
   echo "error: port 8080 is already in use" >&2
@@ -44,7 +51,7 @@ rm -f "$TARGET"/e2e-*.profraw
 LLVM_PROFILE_FILE="$TARGET/e2e-%p.profraw" \
   LAGUN_DB=e2e/.lagun-e2e.db \
   LAGUN_DISABLE_KEYRING=1 \
-  "$TARGET/release/lagun" serve --port 8080 --no-open \
+  "$SERVER_BIN" serve --port 8080 --no-open \
   >"$TARGET/e2e-server.log" 2>&1 &
 SERVER_PID=$!
 
@@ -86,10 +93,6 @@ OBJECTS=()
 while IFS= read -r object; do OBJECTS+=("$object"); done < <(
   find "$TARGET/debug/build/lagun" -path '*/out/*' -type f -perm -111 \
     \( -name 'lagun*' -o -name 'integration*' \) 2>/dev/null
-  find "$TARGET/debug/deps" -maxdepth 1 -type f -perm -111 \
-    \( -name 'lagun-*' -o -name 'integration-*' \) 2>/dev/null
-  [[ -f "$TARGET/debug/lagun" ]] && printf '%s\n' "$TARGET/debug/lagun"
-  [[ -f "$TARGET/release/lagun" ]] && printf '%s\n' "$TARGET/release/lagun"
 )
 if [[ "${#OBJECTS[@]}" -eq 0 ]]; then
   echo "error: no instrumented binaries were found" >&2

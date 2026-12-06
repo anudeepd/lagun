@@ -1015,3 +1015,717 @@ pub fn read_connections_file(path: &Path) -> Result<Vec<serde_yaml::Value>, Stri
         .ok_or_else(|| "connections.yaml: 'connections' must be a list".to_string())?;
     Ok(entries.clone())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::config::CryptoConfig;
+
+    fn crypto_for(directory: &Path) -> Crypto {
+        Crypto::new(CryptoConfig {
+            keyring_service: "lagun-store-test".into(),
+            keyring_account: "unused".into(),
+            fallback_key_path: directory.join("master.key"),
+            disable_keyring: true,
+        })
+    }
+
+    async fn test_store() -> (tempfile::TempDir, Store) {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let store = Store::open(
+            &directory.path().join("lagun.db"),
+            crypto_for(directory.path()),
+            Duration::from_millis(10),
+            2,
+        )
+        .await
+        .expect("open store");
+        (directory, store)
+    }
+
+    fn session(name: &str) -> SessionCreate {
+        SessionCreate {
+            name: name.into(),
+            host: "127.0.0.1".into(),
+            port: 3307,
+            username: "dev".into(),
+            password: "secret".into(),
+            default_db: Some("dev".into()),
+            query_limit: 100,
+            ssl_enabled: false,
+            selected_databases: vec!["dev".into()],
+        }
+    }
+
+    fn managed_profile(key: &str, allowed: &[&str]) -> ManagedProfile {
+        ManagedProfile {
+            key: key.into(),
+            name: format!("Managed {key}"),
+            host: "127.0.0.1".into(),
+            port: 3307,
+            username: "shared".into(),
+            password_enc: "encrypted".into(),
+            default_db: Some("dev".into()),
+            query_limit: 250,
+            ssl_enabled: true,
+            is_default: true,
+            selected_databases: vec!["dev".into(), "other".into()],
+            allowed_users: allowed.iter().map(|user| user.to_string()).collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn sessions_are_created_updated_listed_and_deleted() {
+        let (_directory, store) = test_store().await;
+        assert!(store.get_session("missing", None).await.unwrap().is_none());
+        assert!(
+            store
+                .get_session_password("missing")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(!store.can_access_session("missing", "alice").await.unwrap());
+        assert!(!store.is_managed_session("missing").await.unwrap());
+
+        let first = store
+            .create_session(&session("first"), Some("alice"))
+            .await
+            .unwrap();
+        let second = store
+            .create_session(&session("second"), Some("bob"))
+            .await
+            .unwrap();
+        assert_eq!(first.port, 3307);
+        assert_eq!(first.selected_databases, ["dev"]);
+        assert_eq!(first.query_limit, 100);
+        assert!(!first.managed);
+        assert_eq!(
+            store
+                .get_session_password(&first.id)
+                .await
+                .unwrap()
+                .unwrap(),
+            "secret"
+        );
+
+        // Acting user on a private session is a no-op for scope.
+        let update = SessionUpdate {
+            name: Some("renamed".into()),
+            host: Some("db.example.test".into()),
+            port: Some(3308),
+            username: Some("other".into()),
+            default_db: Some("other_db".into()),
+            query_limit: Some(250),
+            ssl_enabled: Some(true),
+            selected_databases: Some(vec!["one".into(), "two".into()]),
+            ..Default::default()
+        };
+        let updated = store
+            .update_session(&first.id, &update, Some("alice"), Some("new-secret"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.name, "renamed");
+        assert_eq!(updated.host, "db.example.test");
+        assert_eq!(updated.port, 3308);
+        assert_eq!(updated.username, "other");
+        assert_eq!(updated.default_db.as_deref(), Some("other_db"));
+        assert_eq!(updated.query_limit, 250);
+        assert!(updated.ssl_enabled);
+        assert_eq!(updated.selected_databases, ["one", "two"]);
+        assert_eq!(
+            store
+                .get_session_password(&first.id)
+                .await
+                .unwrap()
+                .unwrap(),
+            "new-secret"
+        );
+
+        // An empty update only reads the session back.
+        let unchanged = store
+            .update_session(&first.id, &SessionUpdate::default(), None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(unchanged.name, "renamed");
+        assert!(
+            store
+                .update_session("missing", &update, None, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        assert!(store.get_session_raw(&first.id).await.unwrap().is_some());
+        assert!(store.get_session_raw("missing").await.unwrap().is_none());
+        let raw = store.list_sessions_raw().await.unwrap();
+        assert_eq!(raw.len(), 2);
+        assert_eq!(raw[0].name, "renamed");
+        assert!(!raw[0].password_enc.is_empty());
+        let all = store.list_sessions().await.unwrap();
+        assert_eq!(all.len(), 2);
+
+        assert!(store.can_access_session(&first.id, "alice").await.unwrap());
+        assert!(
+            !store
+                .can_access_session(&first.id, "stranger")
+                .await
+                .unwrap()
+        );
+        assert!(store.delete_session(&first.id).await.unwrap());
+        assert!(!store.delete_session(&first.id).await.unwrap());
+        assert_eq!(store.list_sessions().await.unwrap().len(), 1);
+        assert_eq!(second.name, "second");
+    }
+
+    #[tokio::test]
+    async fn managed_sessions_apply_per_user_scope_and_inventory() {
+        let (_directory, store) = test_store().await;
+        let private = store
+            .create_session(&session("private"), Some("alice"))
+            .await
+            .unwrap();
+        // No managed sessions: the bulk scope query returns early.
+        assert_eq!(
+            store.list_sessions_for_user("alice").await.unwrap().len(),
+            1
+        );
+
+        store
+            .upsert_managed_session(&managed_profile("shared", &["alice", "bob"]))
+            .await
+            .unwrap();
+        let sessions = store.list_sessions_for_user("alice").await.unwrap();
+        assert_eq!(sessions.len(), 2);
+        let managed = sessions
+            .iter()
+            .find(|session| session.managed)
+            .expect("managed session");
+        assert_eq!(managed.name, "Managed shared");
+        assert_eq!(managed.managed_selected_databases, ["dev", "other"]);
+        assert!(managed.selected_databases.is_empty());
+        assert!(managed.is_default);
+        assert!(managed.ssl_enabled);
+        assert!(store.is_managed_session(&managed.id).await.unwrap());
+        assert!(
+            store
+                .can_access_session(&managed.id, "alice")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .can_access_session(&managed.id, "carol")
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .list_sessions_for_user("carol")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let scope = SessionUpdate {
+            selected_databases: Some(vec!["dev".into()]),
+            ..Default::default()
+        };
+        let scoped = store
+            .update_session(&managed.id, &scope, Some("alice"), None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(scoped.selected_databases, ["dev"]);
+        // The stored ceiling is untouched by a per-user scope update.
+        assert_eq!(scoped.managed_selected_databases, ["dev", "other"]);
+        assert_eq!(
+            store
+                .get_session(&managed.id, Some("bob"))
+                .await
+                .unwrap()
+                .unwrap()
+                .selected_databases,
+            Vec::<String>::new()
+        );
+        // A managed update without an acting user writes the columns directly.
+        let raw_update = store
+            .update_session(&managed.id, &scope, None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(raw_update.selected_databases, ["dev"]);
+
+        store
+            .hide_shared_session(&managed.id, "alice")
+            .await
+            .unwrap();
+        store
+            .hide_shared_session(&managed.id, "alice")
+            .await
+            .unwrap();
+        assert!(
+            store
+                .list_sessions_for_user("alice")
+                .await
+                .unwrap()
+                .iter()
+                .all(|session| !session.managed)
+        );
+        assert!(
+            !store
+                .can_access_session(&managed.id, "alice")
+                .await
+                .unwrap()
+        );
+        let bob = store.list_sessions_for_user("bob").await.unwrap();
+        assert_eq!(bob.len(), 1);
+        assert_eq!(bob[0].selected_databases, Vec::<String>::new());
+
+        // Upserting the same key updates in place and narrows the stored scope.
+        let mut profile = managed_profile("shared", &["bob"]);
+        profile.selected_databases = vec!["dev".into()];
+        store.upsert_managed_session(&profile).await.unwrap();
+        let raw = store
+            .list_sessions_raw()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id == managed.id)
+            .expect("managed raw row");
+        assert_eq!(raw.selected_databases, ["dev"]);
+        assert!(
+            !store
+                .can_access_session(&managed.id, "alice")
+                .await
+                .unwrap()
+        );
+        assert!(store.can_access_session(&managed.id, "bob").await.unwrap());
+
+        let (total, managed_count, private_count) = store.count_admin_connections().await.unwrap();
+        assert_eq!((total, managed_count, private_count), (2, 1, 1));
+
+        let (first_page, cursor) = store.list_admin_connections(None, 1).await.unwrap();
+        assert_eq!(first_page.len(), 1);
+        assert_eq!(first_page[0].id, managed.id);
+        assert_eq!(first_page[0].shared_user_count, 1);
+        let cursor = cursor.expect("next cursor");
+        let (second_page, next) = store
+            .list_admin_connections(Some(&cursor), 1)
+            .await
+            .unwrap();
+        assert_eq!(second_page.len(), 1);
+        assert_eq!(second_page[0].id, private.id);
+        let cursor = next.expect("second cursor");
+        let (third_page, next) = store
+            .list_admin_connections(Some(&cursor), 1)
+            .await
+            .unwrap();
+        assert!(third_page.is_empty());
+        assert!(next.is_none());
+        assert!(store.list_admin_connections(Some("!!!"), 10).await.is_err());
+
+        // Corrupt scope JSON falls back to an empty list.
+        sqlx::query(
+            "INSERT INTO session_user_scope (session_id, username, selected_databases) VALUES (?, ?, ?)",
+        )
+        .bind(&managed.id)
+        .bind("dave")
+        .bind("not-json")
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        store
+            .upsert_managed_session(&managed_profile("shared", &["dave"]))
+            .await
+            .unwrap();
+        assert!(
+            store
+                .get_session(&managed.id, Some("dave"))
+                .await
+                .unwrap()
+                .unwrap()
+                .selected_databases
+                .is_empty()
+        );
+
+        // Corrupt stored values clamp to safe defaults instead of failing reads.
+        sqlx::query(
+            "UPDATE sessions SET port = 70000, query_limit = 0, created_at = 'not-a-date', selected_databases = 'nope' WHERE id = ?",
+        )
+        .bind(&private.id)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        let corrupt = store.get_session(&private.id, None).await.unwrap().unwrap();
+        assert_eq!(corrupt.port, u16::MAX);
+        assert_eq!(corrupt.query_limit, 1);
+        assert_eq!(corrupt.created_at, DateTime::<Utc>::UNIX_EPOCH);
+        assert!(corrupt.selected_databases.is_empty());
+
+        store.delete_session(&managed.id).await.unwrap();
+        assert!(
+            store
+                .get_session(&managed.id, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_events_are_filtered_purged_and_summarized() {
+        let (_directory, store) = test_store().await;
+        assert_eq!(store.audit_summary(None).await.unwrap(), (0, 0));
+        assert_eq!(store.count_audit_before("9999").await.unwrap(), 0);
+
+        for (user, method, path, session, details, status) in [
+            ("alice", "GET", "/api/v1/sessions", None, None, 200),
+            (
+                "bob",
+                "POST",
+                "/api/v1/sessions/abc/query",
+                Some("abc"),
+                Some(r#"{"sql":"SELECT 1"}"#),
+                500,
+            ),
+            (
+                "Alice",
+                "DELETE",
+                "/api/v1/admin/users/carol",
+                None,
+                Some("removed"),
+                200,
+            ),
+        ] {
+            store
+                .record_audit(user, method, path, session, details, status, 1.5)
+                .await
+                .unwrap();
+        }
+
+        let (total, users) = store.audit_summary(None).await.unwrap();
+        assert_eq!((total, users), (3, 3));
+        let (recent, recent_users) = store
+            .audit_summary(Some("2000-01-01T00:00:00Z"))
+            .await
+            .unwrap();
+        assert_eq!((recent, recent_users), (3, 3));
+        let (future, future_users) = store
+            .audit_summary(Some("2999-01-01T00:00:00Z"))
+            .await
+            .unwrap();
+        assert_eq!((future, future_users), (0, 0));
+        assert_eq!(
+            store
+                .count_audit_before("2999-01-01T00:00:00Z")
+                .await
+                .unwrap(),
+            3
+        );
+
+        assert_eq!(
+            store
+                .list_audit(None, None, 10, None, None, None, None)
+                .await
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(
+            store
+                .list_audit(Some("ali"), None, 10, None, None, None, None)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            store
+                .list_audit(None, Some("2000-01-01"), 10, None, None, None, None)
+                .await
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(
+            store
+                .list_audit(None, None, 10, Some("query"), None, None, None)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .list_audit(None, None, 10, None, Some(500), None, None)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .list_audit(None, None, 10, None, None, Some("removed"), None)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        let before_id = store
+            .list_audit(None, None, 2, None, None, None, None)
+            .await
+            .unwrap()[1]
+            .id;
+        assert_eq!(
+            store
+                .list_audit(None, None, 10, None, None, None, Some(before_id))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        let all = store
+            .list_audit(
+                Some("ali"),
+                Some("2000"),
+                10,
+                Some("sessions"),
+                Some(200),
+                Some("get"),
+                Some(100),
+            )
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].username, "alice");
+
+        // An event with LIKE metacharacters still matches literally.
+        store
+            .record_audit("percent%user", "GET", "/a_b/c", None, None, 200, 0.2)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .list_audit(Some("percent%"), None, 10, Some("a_b"), None, None, None)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Nothing old enough: no vacuum branch.
+        assert_eq!(store.purge_audit("1970-01-01T00:00:01Z").await.unwrap(), 0);
+        assert_eq!(
+            store
+                .list_audit(None, None, 10, None, None, None, None)
+                .await
+                .unwrap()
+                .len(),
+            4
+        );
+        // Remove everything; this crosses the 25% threshold and vacuums.
+        assert_eq!(store.purge_audit("2999-01-01T00:00:00Z").await.unwrap(), 4);
+        assert_eq!(
+            store
+                .list_audit(None, None, 10, None, None, None, None)
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_ciphertext_and_unwritable_paths_report_errors() {
+        let (_directory, store) = test_store().await;
+        let created = store
+            .create_session(&session("broken"), None)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE sessions SET password_enc = 'not-a-token' WHERE id = ?")
+            .bind(&created.id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(store.get_session_password(&created.id).await.is_err());
+
+        let directory = tempfile::tempdir().unwrap();
+        let broken_key = directory.path().join("broken-key");
+        std::fs::create_dir(&broken_key).unwrap();
+        let broken_crypto = Crypto::new(CryptoConfig {
+            keyring_service: "lagun-store-test".into(),
+            keyring_account: "unused".into(),
+            fallback_key_path: broken_key,
+            disable_keyring: true,
+        });
+        let broken = Store::open(
+            &directory.path().join("broken.db"),
+            broken_crypto,
+            Duration::from_millis(10),
+            1,
+        )
+        .await
+        .expect("open with broken key");
+        assert!(
+            broken
+                .create_session(&session("broken-key"), None)
+                .await
+                .is_err()
+        );
+
+        let directory = tempfile::tempdir().unwrap();
+        let not_a_directory = directory.path().join("file");
+        std::fs::write(&not_a_directory, "x").unwrap();
+        let error = Store::open(
+            &not_a_directory.join("nested").join("lagun.db"),
+            crypto_for(directory.path()),
+            Duration::from_millis(10),
+            0,
+        )
+        .await;
+        assert!(error.is_err());
+    }
+
+    #[tokio::test]
+    async fn version_one_databases_gain_the_scope_table() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("old.db");
+        let options = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE sessions (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, host TEXT NOT NULL, port INTEGER NOT NULL,
+                username TEXT NOT NULL, password_enc TEXT NOT NULL, default_db TEXT,
+                query_limit INTEGER NOT NULL, ssl_enabled INTEGER NOT NULL, created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL, selected_databases TEXT NOT NULL,
+                owner_username TEXT, managed INTEGER NOT NULL, config_key TEXT, is_default INTEGER NOT NULL,
+                managed_selected_databases TEXT NOT NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("PRAGMA user_version = 1")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+
+        let store = Store::open(
+            &path,
+            crypto_for(directory.path()),
+            Duration::from_millis(10),
+            1,
+        )
+        .await
+        .expect("migrate v1 to v2");
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let scope_table: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name = 'session_user_scope'",
+        )
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(scope_table, 1);
+        // Opening a current database is a no-op migration.
+        store.close().await;
+        let reopened = Store::open(
+            &path,
+            crypto_for(directory.path()),
+            Duration::from_millis(10),
+            1,
+        )
+        .await
+        .expect("open current");
+        assert!(reopened.list_sessions().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn stored_timestamps_use_seconds_when_microseconds_are_zero() {
+        // The second-precision branch only occurs when the clock lands exactly
+        // on a microsecond boundary. Sampling many timestamps exercises it
+        // without changing how timestamps are stored.
+        let mut saw_second_precision = false;
+        for _ in 0..20_000_000 {
+            let value = now_stored();
+            assert!(value.contains('T'));
+            if !value.contains('.') {
+                saw_second_precision = true;
+                break;
+            }
+        }
+        assert!(saw_second_precision);
+    }
+
+    #[test]
+    fn cursor_and_connection_file_helpers_validate_input() {
+        let cursor = AdminConnectionCursor {
+            managed: true,
+            is_default: false,
+            name: "name".into(),
+            id: "id".into(),
+        };
+        let encoded = cursor.encode();
+        let decoded = AdminConnectionCursor::decode(&encoded).unwrap();
+        assert!(decoded.managed);
+        assert!(!decoded.is_default);
+        assert_eq!(decoded.name, "name");
+        assert_eq!(decoded.id, "id");
+
+        for invalid in ["", "!!!", "bm90LWpzb24", "e30", "WzEsMiwzXQ"] {
+            assert!(AdminConnectionCursor::decode(invalid).is_err(), "{invalid}");
+        }
+        let wrong_types = {
+            use base64::Engine;
+            base64::engine::general_purpose::URL_SAFE.encode("[1,false,\"n\",\"i\"]")
+        };
+        assert!(AdminConnectionCursor::decode(&wrong_types).is_err());
+        let wrong_length = {
+            use base64::Engine;
+            base64::engine::general_purpose::URL_SAFE.encode("[true,false,\"n\",\"i\",1]")
+        };
+        assert!(AdminConnectionCursor::decode(&wrong_length).is_err());
+
+        let pattern = contains_pattern(r#"a%b_c\d"#);
+        assert_eq!(pattern, r#"%a\%b\_c\\d%"#);
+        assert_eq!(parse_databases(None), Vec::<String>::new());
+        assert_eq!(parse_databases(Some(String::new())), Vec::<String>::new());
+        assert_eq!(
+            parse_databases(Some("[\"a\",\"b\"]".into())),
+            vec!["a".to_string(), "b".to_string()]
+        );
+        assert!(parse_databases(Some("bad".into())).is_empty());
+        assert!(parse_stored("2024-01-01T00:00:00Z") > DateTime::<Utc>::UNIX_EPOCH);
+        assert_eq!(parse_stored("bad"), DateTime::<Utc>::UNIX_EPOCH);
+
+        let directory = tempfile::tempdir().unwrap();
+        let valid = directory.path().join("connections.yaml");
+        std::fs::write(
+            &valid,
+            "connections:\n  - id: one\n    name: One\n  - id: two\n",
+        )
+        .unwrap();
+        assert_eq!(read_connections_file(&valid).unwrap().len(), 2);
+        let top_level = directory.path().join("top.yaml");
+        std::fs::write(&top_level, "- a\n- b\n").unwrap();
+        assert!(read_connections_file(&top_level).is_err());
+        let malformed = directory.path().join("bad.yaml");
+        std::fs::write(&malformed, "connections: [").unwrap();
+        assert!(read_connections_file(&malformed).is_err());
+        assert!(read_connections_file(&directory.path().join("missing.yaml")).is_err());
+    }
+}

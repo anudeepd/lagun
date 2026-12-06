@@ -98,3 +98,160 @@ impl AuditSink {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    async fn test_store(directory: &std::path::Path) -> Store {
+        let crypto = crate::crypto::Crypto::new(crate::config::CryptoConfig {
+            keyring_service: "lagun-audit-test".into(),
+            keyring_account: "unused".into(),
+            fallback_key_path: directory.join("master.key"),
+            disable_keyring: true,
+        });
+        Store::open(
+            &directory.join("lagun.db"),
+            crypto,
+            Duration::from_millis(10),
+            1,
+        )
+        .await
+        .unwrap()
+    }
+
+    fn record(username: &str) -> AuditRecord {
+        AuditRecord {
+            username: username.into(),
+            method: "POST".into(),
+            path: "/api/v1/test".into(),
+            session_id: Some("s1".into()),
+            details: Some("{\"ok\":true}".into()),
+            status_code: 200,
+            duration_ms: 1.25,
+        }
+    }
+
+    #[tokio::test]
+    async fn records_events_and_stops_accepting_after_shutdown() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = test_store(directory.path()).await;
+        let config = std::sync::Arc::new(test_config(directory.path()));
+        let sink = AuditSink::start(store.clone(), config);
+        sink.record(record("alice"));
+        sink.shutdown().await;
+        let events = store
+            .list_audit(None, None, 10, None, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].username, "alice");
+        // Recording after shutdown is a no-op.
+        sink.record(record("bob"));
+        sink.shutdown().await;
+        assert_eq!(
+            store
+                .list_audit(None, None, 10, None, None, None, None)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn suppressed_failures_are_reported_after_the_warning_interval() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = test_store(directory.path()).await;
+        store.close().await;
+        let mut config = test_config(directory.path());
+        config.audit_warning_interval = Duration::from_millis(5);
+        let sink = AuditSink::start(store, std::sync::Arc::new(config));
+        sink.record(record("first"));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        sink.record(record("second"));
+        sink.record(record("third"));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        sink.record(record("fourth"));
+        sink.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn failed_writes_and_full_queues_are_tolerated() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = test_store(directory.path()).await;
+        store.close().await;
+        let config = std::sync::Arc::new(test_config(directory.path()));
+        let sink = AuditSink::start(store, config);
+        for index in 0..4 {
+            sink.record(record(&format!("user{index}")));
+        }
+        sink.shutdown().await;
+
+        // A positive warning interval suppresses repeated failures.
+        let store = test_store(directory.path()).await;
+        store.close().await;
+        let mut throttled = test_config(directory.path());
+        throttled.audit_warning_interval = Duration::from_secs(3600);
+        let sink = AuditSink::start(store, std::sync::Arc::new(throttled));
+        sink.record(record("first"));
+        sink.record(record("second"));
+        sink.record(record("third"));
+        sink.shutdown().await;
+
+        // A tiny channel with a live receiver drops records instead of blocking.
+        let (sender, _receiver) = mpsc::channel(1);
+        let sink = AuditSink {
+            sender: Mutex::new(Some(sender)),
+            dropped: AtomicU64::new(1000),
+            task: Mutex::new(None),
+        };
+        sink.record(record("first"));
+        sink.record(record("second"));
+        assert_eq!(sink.dropped.load(Ordering::Relaxed), 1001);
+        sink.shutdown().await;
+    }
+
+    fn test_config(directory: &std::path::Path) -> Config {
+        let _ = directory;
+        Config {
+            db_path: PathBuf::from("unused"),
+            sqlite_busy: Duration::from_millis(10),
+            sqlite_pool_size: 1,
+            audit_warning_interval: Duration::ZERO,
+            pool_max_size: 1,
+            global_connection_limit: 1,
+            acquire_timeout: Duration::from_secs(1),
+            pool_idle: Duration::from_secs(1),
+            pool_reap_interval: Duration::from_secs(1),
+            pool_close_grace: Duration::from_secs(1),
+            db_healthcheck_interval: Duration::from_secs(1),
+            query_max_runtime: Duration::from_secs(1),
+            query_max_result_rows: 100,
+            export_max_runtime: Duration::from_secs(1),
+            export_max_concurrency: 1,
+            export_queue_timeout: Duration::from_secs(1),
+            bulk_max_statements: 10,
+            bulk_max_body_bytes: 1024,
+            bulk_max_statement_bytes: 1024,
+            bulk_lock_wait_timeout: 1,
+            bulk_max_runtime: Duration::from_secs(1),
+            import_max_file_bytes: 1024,
+            import_max_runtime: Duration::from_secs(1),
+            import_max_batch_bytes: 1024,
+            import_max_statement_bytes: 1024,
+            allowed_db_hosts: Vec::new(),
+            ldap: None,
+            log_file: None,
+            dev: false,
+            static_dir: None,
+            crypto: crate::config::CryptoConfig {
+                keyring_service: "unused".into(),
+                keyring_account: "unused".into(),
+                fallback_key_path: directory.join("unused.key"),
+                disable_keyring: true,
+            },
+        }
+    }
+}

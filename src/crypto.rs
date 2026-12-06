@@ -100,15 +100,18 @@ impl Crypto {
 }
 
 fn load_or_create_fernet(config: &CryptoConfig) -> Option<Fernet> {
+    load_or_create_fernet_with(config, &OsKeyring)
+}
+
+fn load_or_create_fernet_with(config: &CryptoConfig, keyring: &dyn KeyringStore) -> Option<Fernet> {
     if config.disable_keyring {
         return file_fernet(config);
     }
-    match load_keyring_key(config) {
-        Ok(Some(key)) => match Fernet::new(&key) {
+    match load_keyring_key_with(config, keyring) {
+        Ok(key) => match Fernet::new(&key) {
             Some(fernet) => return Some(fernet),
             None => tracing::warn!("the OS keyring holds a malformed Lagun master key"),
         },
-        Ok(None) => {}
         Err(error) => tracing::warn!(
             error = %error,
             "OS keyring unavailable; using {} instead. Keep that file private and stable — it decrypts every stored connection password.",
@@ -143,21 +146,38 @@ fn file_fernet(config: &CryptoConfig) -> Option<Fernet> {
     }
 }
 
-fn load_keyring_key(config: &CryptoConfig) -> Result<Option<String>, keyring::Error> {
-    let entry = keyring::Entry::new(&config.keyring_service, &config.keyring_account)?;
-    match entry.get_password() {
-        Ok(value) if !value.trim().is_empty() => Ok(Some(value)),
-        Ok(_) => {
-            let generated = Fernet::generate_key();
-            entry.set_password(&generated)?;
-            Ok(Some(generated))
+trait KeyringStore {
+    fn get(&self, service: &str, account: &str) -> Result<Option<String>, keyring::Error>;
+    fn set(&self, service: &str, account: &str, value: &str) -> Result<(), keyring::Error>;
+}
+
+struct OsKeyring;
+
+impl KeyringStore for OsKeyring {
+    fn get(&self, service: &str, account: &str) -> Result<Option<String>, keyring::Error> {
+        match keyring::Entry::new(service, account)?.get_password() {
+            Ok(value) => Ok(Some(value)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(error) => Err(error),
         }
-        Err(keyring::Error::NoEntry) => {
+    }
+
+    fn set(&self, service: &str, account: &str, value: &str) -> Result<(), keyring::Error> {
+        keyring::Entry::new(service, account)?.set_password(value)
+    }
+}
+
+fn load_keyring_key_with(
+    config: &CryptoConfig,
+    keyring: &dyn KeyringStore,
+) -> Result<String, keyring::Error> {
+    match keyring.get(&config.keyring_service, &config.keyring_account)? {
+        Some(value) if !value.trim().is_empty() => Ok(value),
+        Some(_) | None => {
             let generated = Fernet::generate_key();
-            entry.set_password(&generated)?;
-            Ok(Some(generated))
+            keyring.set(&config.keyring_service, &config.keyring_account, &generated)?;
+            Ok(generated)
         }
-        Err(error) => Err(error),
     }
 }
 
@@ -389,8 +409,171 @@ mod tests {
         assert!(missing.encrypt_password("secret").await.is_ok());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn key_file_permissions_are_repaired_and_directory_keys_fail() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("master.key");
+        std::fs::write(&path, Fernet::generate_key()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_key_file(&path).unwrap().is_some());
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(
+            read_key_file(&directory.path().join("missing"))
+                .unwrap()
+                .is_none()
+        );
+
+        let key_directory = directory.path().join("keydir");
+        std::fs::create_dir(&key_directory).unwrap();
+        let config = CryptoConfig {
+            keyring_service: "lagun-test".into(),
+            keyring_account: "unused".into(),
+            fallback_key_path: key_directory,
+            disable_keyring: true,
+        };
+        assert!(file_fernet(&config).is_none());
+
+        let readonly = directory.path().join("readonly");
+        std::fs::create_dir(&readonly).unwrap();
+        std::fs::set_permissions(&readonly, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let result = read_or_create_key_file(&readonly.join("nested").join("master.key"));
+        std::fs::set_permissions(&readonly, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.is_err());
+        // A path without a parent component cannot be created.
+        assert!(read_or_create_key_file(std::path::Path::new("/")).is_err());
+    }
+
+    #[tokio::test]
+    async fn unavailable_master_keys_report_errors_and_are_cached() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = CryptoConfig {
+            keyring_service: "lagun-test".into(),
+            keyring_account: "unused".into(),
+            fallback_key_path: directory.path().to_path_buf(),
+            disable_keyring: true,
+        };
+        let crypto = Crypto::new(config);
+        assert!(crypto.encrypt_password("secret").await.is_err());
+        assert!(crypto.encrypt_password("secret").await.is_err());
+        assert!(crypto.decrypt_password("token").await.is_err());
+        let _ = CredentialDecryptError::from(CryptoError::Decrypt);
+        assert_eq!(
+            CryptoError::Decrypt.to_string(),
+            "stored credentials cannot be decrypted — the master key changed since they were saved. Re-enter the password for this connection."
+        );
+        assert!(CryptoError::Passphrase.to_string().contains("passphrase"));
+    }
+
     #[test]
     fn passphrase_decryption_rejects_bad_tokens() {
         assert!(decrypt_with_passphrase("not-a-token", "pass", b"salt").is_err());
+    }
+    struct FakeKeyring {
+        value: std::sync::Mutex<Option<String>>,
+        fail_get: std::sync::atomic::AtomicBool,
+        fail_set: std::sync::atomic::AtomicBool,
+        sets: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FakeKeyring {
+        fn new(value: Option<&str>) -> Self {
+            Self {
+                value: std::sync::Mutex::new(value.map(str::to_string)),
+                fail_get: std::sync::atomic::AtomicBool::new(false),
+                fail_set: std::sync::atomic::AtomicBool::new(false),
+                sets: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn fail_get() -> Self {
+            let keyring = Self::new(None);
+            keyring
+                .fail_get
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            keyring
+        }
+
+        fn fail_set() -> Self {
+            let keyring = Self::new(None);
+            keyring
+                .fail_set
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            keyring
+        }
+    }
+
+    impl KeyringStore for FakeKeyring {
+        fn get(&self, _: &str, _: &str) -> Result<Option<String>, keyring::Error> {
+            if self.fail_get.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(keyring::Error::PlatformFailure(Box::new(
+                    std::io::Error::other("keyring unavailable"),
+                )));
+            }
+            Ok(self.value.lock().unwrap().clone())
+        }
+
+        fn set(&self, _: &str, _: &str, value: &str) -> Result<(), keyring::Error> {
+            self.sets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail_set.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(keyring::Error::PlatformFailure(Box::new(
+                    std::io::Error::other("keyring read-only"),
+                )));
+            }
+            *self.value.lock().unwrap() = Some(value.to_string());
+            Ok(())
+        }
+    }
+
+    fn config(directory: &tempfile::TempDir) -> CryptoConfig {
+        CryptoConfig {
+            keyring_service: "lagun-fake".into(),
+            keyring_account: "master_key".into(),
+            fallback_key_path: directory.path().join("master.key"),
+            disable_keyring: false,
+        }
+    }
+
+    #[test]
+    fn keyring_loading_covers_existing_generated_and_failed_values() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = config(&directory);
+        let valid = FakeKeyring::new(Some(&Fernet::generate_key()));
+        let key = load_keyring_key_with(&config, &valid).expect("existing");
+        assert!(Fernet::new(&key).is_some());
+        assert_eq!(valid.sets.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        for keyring in [FakeKeyring::new(None), FakeKeyring::new(Some("  "))] {
+            let key = load_keyring_key_with(&config, &keyring).expect("generated");
+            assert!(Fernet::new(&key).is_some());
+            assert_eq!(keyring.sets.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+
+        assert!(load_keyring_key_with(&config, &FakeKeyring::fail_get()).is_err());
+        assert!(load_keyring_key_with(&config, &FakeKeyring::fail_set()).is_err());
+
+        assert!(load_or_create_fernet_with(&config, &FakeKeyring::fail_get()).is_some());
+        assert!(load_or_create_fernet_with(&config, &FakeKeyring::fail_set()).is_some());
+        assert!(
+            load_or_create_fernet_with(&config, &FakeKeyring::new(Some("not-a-fernet-key")))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn file_errors_and_invalid_keys_return_none() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = config(&directory);
+        std::fs::create_dir_all(&config.fallback_key_path).unwrap();
+        assert!(file_fernet(&config).is_none());
+
+        let invalid = directory.path().join("invalid.key");
+        std::fs::write(&invalid, "not-a-key").unwrap();
+        config.fallback_key_path = invalid;
+        assert!(file_fernet(&config).is_none());
     }
 }

@@ -15,25 +15,15 @@ use crate::auth::Identity;
 use crate::db::net::require_host_allowed;
 use crate::db::pool::probe_opts;
 use crate::db::util::SYSTEM_DBS;
-use crate::error::{ApiError, Detail};
+use crate::error::ApiError;
 use crate::models::{ProbeRequest, SessionCreate, SessionRead, SessionUpdate, TestResult};
 use crate::state::{AppState, filter_databases, outside_ceiling};
 
-use super::{json_detail, validation_error, validation_issue};
+use super::{validation_error, validation_issue};
 
 const PROBE_RATE_LIMIT: usize = 60;
 const PROBE_WINDOW: Duration = Duration::from_secs(60);
 const PROBE_WINDOW_MAX_CALLERS: usize = 1024;
-const MANAGED_LOCKED_FIELDS: [&str; 8] = [
-    "name",
-    "host",
-    "port",
-    "username",
-    "password",
-    "default_db",
-    "query_limit",
-    "ssl_enabled",
-];
 
 pub async fn list_sessions(
     State(state): State<Arc<AppState>>,
@@ -93,18 +83,16 @@ pub async fn update_session(
         require_host_allowed(&state.config, host)?;
     }
     if session.managed {
-        for field in MANAGED_LOCKED_FIELDS {
-            let sent = match field {
-                "name" => data.name.is_some(),
-                "host" => data.host.is_some(),
-                "port" => data.port.is_some(),
-                "username" => data.username.is_some(),
-                "password" => data.password.is_some(),
-                "default_db" => data.default_db.is_some(),
-                "query_limit" => data.query_limit.is_some(),
-                "ssl_enabled" => data.ssl_enabled.is_some(),
-                _ => false,
-            };
+        for (field, sent) in [
+            ("name", data.name.is_some()),
+            ("host", data.host.is_some()),
+            ("port", data.port.is_some()),
+            ("username", data.username.is_some()),
+            ("password", data.password.is_some()),
+            ("default_db", data.default_db.is_some()),
+            ("query_limit", data.query_limit.is_some()),
+            ("ssl_enabled", data.ssl_enabled.is_some()),
+        ] {
             if sent {
                 return Err(ApiError::forbidden(format!(
                     "Field '{field}' is locked: managed in connections.yaml — ask an admin to change."
@@ -167,7 +155,7 @@ pub async fn delete_session(
     if !removed {
         return Err(ApiError::not_found("Session not found"));
     }
-    super::table_ops::invalidate_analyze_cache(&state, Some(&session_id));
+    super::table_ops::invalidate_analyze_cache(&state, &session_id);
     state.pools.close_pool(&session_id).await;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -477,13 +465,6 @@ fn validate_probe(data: &ProbeRequest, max_rows: u64) -> Result<(), ApiError> {
     Ok(())
 }
 
-// Keep the shared JSON error helper imported for callers that build structured
-// details through it.
-#[allow(dead_code)]
-fn _detail(message: &str) -> Detail {
-    json_detail(message)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -597,5 +578,65 @@ mod tests {
             false,
         );
         assert_eq!(error, "The server rejected these credentials.");
+    }
+
+    #[test]
+    fn probe_error_maps_server_and_io_codes() {
+        let server = |code| {
+            mysql_async::Error::Server(mysql_async::ServerError {
+                code,
+                message: "server".into(),
+                state: "HY000".into(),
+            })
+        };
+        assert_eq!(
+            probe_error(&server(1044), false),
+            "The account is not allowed to use that database."
+        );
+        assert_eq!(
+            probe_error(&server(2005), false),
+            "Host name could not be resolved."
+        );
+        assert_eq!(
+            probe_error(&server(2002), false),
+            "The server did not accept the connection."
+        );
+        assert_eq!(
+            probe_error(&server(2003), false),
+            "The server did not accept the connection."
+        );
+        assert_eq!(
+            probe_error(&server(9999), false),
+            "The connection could not be established."
+        );
+
+        let lookup = mysql_async::Error::Io(mysql_async::IoError::Io(std::io::Error::other(
+            "dns lookup failed",
+        )));
+        assert_eq!(
+            probe_error(&lookup, false),
+            "Host name could not be resolved."
+        );
+        let name = mysql_async::Error::Io(mysql_async::IoError::Io(std::io::Error::other(
+            "host name unknown",
+        )));
+        assert_eq!(
+            probe_error(&name, false),
+            "Host name could not be resolved."
+        );
+        let resolve = mysql_async::Error::Io(mysql_async::IoError::Io(std::io::Error::other(
+            "could not resolve",
+        )));
+        assert_eq!(
+            probe_error(&resolve, false),
+            "Host name could not be resolved."
+        );
+        let other = mysql_async::Error::Io(mysql_async::IoError::Io(std::io::Error::other(
+            "connection reset",
+        )));
+        assert_eq!(
+            probe_error(&other, false),
+            "The connection could not be established."
+        );
     }
 }

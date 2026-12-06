@@ -252,3 +252,127 @@ impl From<HostNotAllowedError> for ApiError {
         ApiError::forbidden(HOST_NOT_ALLOWED_MESSAGE)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+
+    #[tokio::test]
+    async fn api_errors_render_status_detail_and_headers() {
+        let cases = [
+            (ApiError::bad_request("bad"), StatusCode::BAD_REQUEST),
+            (ApiError::unauthorized("no"), StatusCode::UNAUTHORIZED),
+            (ApiError::forbidden("stop"), StatusCode::FORBIDDEN),
+            (ApiError::not_found("gone"), StatusCode::NOT_FOUND),
+            (ApiError::conflict("clash"), StatusCode::CONFLICT),
+            (
+                ApiError::unprocessable("invalid"),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (ApiError::too_large("big"), StatusCode::PAYLOAD_TOO_LARGE),
+            (
+                ApiError::internal("oops"),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (ApiError::bad_gateway("upstream"), StatusCode::BAD_GATEWAY),
+            (
+                ApiError::service_unavailable("busy"),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+        ];
+        for (error, status) in cases {
+            assert_eq!(error.status, status);
+            let response = error.into_response();
+            assert_eq!(response.status(), status);
+            let body = to_bytes(response.into_body(), 4096).await.unwrap();
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert!(body["detail"].is_string());
+        }
+
+        let error = ApiError::unprocessable(Detail::Json(json!([{"field": "x"}])));
+        assert_eq!(error.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(error.detail.into_value(), json!([{"field": "x"}]));
+
+        let error = ApiError::new(StatusCode::IM_A_TEAPOT, String::from("tea"));
+        assert_eq!(error.to_string(), "tea");
+        let error = ApiError::new(StatusCode::IM_A_TEAPOT, "tea");
+        assert_eq!(error.to_string(), "tea");
+        let error = ApiError::new(StatusCode::IM_A_TEAPOT, Detail::Json(json!({"a": 1})));
+        assert_eq!(error.to_string(), "{\"a\":1}");
+
+        let error = ApiError::service_unavailable("busy");
+        assert_eq!(
+            error.headers[0].0,
+            header::RETRY_AFTER,
+            "retry-after present"
+        );
+        let error = ApiError::internal("x")
+            .with_header(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        let response = error.into_response();
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+
+        let internal = ApiError::internal_from(&std::io::Error::other("boom"));
+        assert_eq!(internal.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(internal.to_string(), "Internal Server Error");
+    }
+
+    #[tokio::test]
+    async fn store_and_database_errors_map_to_expected_responses() {
+        let sqlx: ApiError = sqlx::Error::RowNotFound.into();
+        assert_eq!(sqlx.status, StatusCode::INTERNAL_SERVER_ERROR);
+
+        let store_sqlx: ApiError = crate::store::StoreError::Sqlx(sqlx::Error::RowNotFound).into();
+        assert_eq!(store_sqlx.status, StatusCode::INTERNAL_SERVER_ERROR);
+
+        let decrypt: ApiError =
+            crate::store::StoreError::Crypto(crate::crypto::CryptoError::Decrypt).into();
+        assert_eq!(decrypt.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(decrypt.to_string(), CREDENTIAL_DECRYPT_MESSAGE);
+
+        let crypto: ApiError =
+            crate::store::StoreError::Crypto(crate::crypto::CryptoError::Unavailable("key".into()))
+                .into();
+        assert_eq!(crypto.status, StatusCode::INTERNAL_SERVER_ERROR);
+        let cursor: ApiError = crate::store::StoreError::BadCursor.into();
+        assert_eq!(cursor.status, StatusCode::BAD_REQUEST);
+        assert_eq!(cursor.to_string(), "invalid connection cursor");
+        let other: ApiError = crate::store::StoreError::Other("other".into()).into();
+        assert_eq!(other.to_string(), "other");
+
+        let mysql: ApiError =
+            mysql_async::Error::Other(Box::new(std::io::Error::other("mysql"))).into();
+        assert_eq!(mysql.status, StatusCode::INTERNAL_SERVER_ERROR);
+
+        let connection = DatabaseConnectionError {
+            session_name: "session".into(),
+            host: "127.0.0.1".into(),
+            port: 3306,
+            username: "user".into(),
+            cause: "refused".into(),
+        };
+        assert_eq!(
+            connection.to_string(),
+            "Could not connect to 127.0.0.1:3306 as user for 'session': refused"
+        );
+        let api: ApiError = connection.into();
+        assert_eq!(api.status, StatusCode::BAD_GATEWAY);
+
+        assert_eq!(ConfigError::new("bad config").to_string(), "bad config");
+        assert_eq!(DatabaseCapacityError.to_string(), CAPACITY_MESSAGE);
+        assert_eq!(
+            CredentialDecryptError.to_string(),
+            CREDENTIAL_DECRYPT_MESSAGE
+        );
+        assert_eq!(HostNotAllowedError.to_string(), HOST_NOT_ALLOWED_MESSAGE);
+        let capacity: ApiError = DatabaseCapacityError.into();
+        assert_eq!(capacity.status, StatusCode::SERVICE_UNAVAILABLE);
+        let credential: ApiError = CredentialDecryptError.into();
+        assert_eq!(credential.status, StatusCode::INTERNAL_SERVER_ERROR);
+        let host: ApiError = HostNotAllowedError.into();
+        assert_eq!(host.status, StatusCode::FORBIDDEN);
+    }
+}

@@ -98,11 +98,10 @@ fn bytes_to_json(bytes: &[u8], column: &Column) -> Json {
                 }
                 return Json::Number(Number::from(value));
             }
-            if let Ok(value) = text.parse::<u64>() {
-                if value > JS_MAX_SAFE_INTEGER as u64 {
-                    return Json::String(text.into_owned());
-                }
-                return Json::Number(Number::from(value));
+            if text.parse::<u64>().is_ok() {
+                // Reaching this point means the value is above i64::MAX, so it
+                // is necessarily outside JavaScript's safe integer range.
+                return Json::String(text.into_owned());
             }
             Json::String(text.into_owned())
         }
@@ -274,5 +273,303 @@ mod tests {
         assert_eq!(decode_hex_literal("0x00ff"), Some(vec![0, 255]));
         assert_eq!(decode_hex_literal("0x1"), None);
         assert_eq!(decode_hex_literal("plain"), None);
+    }
+
+    fn column(kind: ColumnType) -> Column {
+        Column::new(kind)
+    }
+
+    fn binary_column(kind: ColumnType) -> Column {
+        Column::new(kind).with_character_set(63)
+    }
+
+    #[test]
+    fn columns_and_scalar_values_serialize() {
+        let columns = vec![
+            Column::new(ColumnType::MYSQL_TYPE_LONG).with_name(b"a"),
+            Column::new(ColumnType::MYSQL_TYPE_VARCHAR).with_name(b"b"),
+        ];
+        assert_eq!(columns_to_names(&columns), vec!["a", "b"]);
+
+        let plain = column(ColumnType::MYSQL_TYPE_LONG);
+        assert_eq!(value_to_json(&Value::NULL, &plain), Json::Null);
+        assert_eq!(
+            value_to_json(&Value::Int(42), &plain),
+            Json::Number(42.into())
+        );
+        assert_eq!(
+            value_to_json(&Value::Int(JS_MAX_SAFE_INTEGER + 1), &plain),
+            Json::String((JS_MAX_SAFE_INTEGER + 1).to_string())
+        );
+        assert_eq!(
+            value_to_json(&Value::Int(-(JS_MAX_SAFE_INTEGER + 1)), &plain),
+            Json::String((-(JS_MAX_SAFE_INTEGER + 1)).to_string())
+        );
+        assert_eq!(
+            value_to_json(&Value::UInt(7), &plain),
+            Json::Number(7.into())
+        );
+        assert_eq!(
+            value_to_json(&Value::UInt(u64::MAX), &plain),
+            Json::String(u64::MAX.to_string())
+        );
+        assert_eq!(
+            value_to_json(&Value::Float(1.5), &plain),
+            Json::Number(Number::from_f64(1.5).unwrap())
+        );
+        assert_eq!(value_to_json(&Value::Float(f32::NAN), &plain), Json::Null);
+        assert_eq!(
+            value_to_json(&Value::Double(2.5), &plain),
+            Json::Number(Number::from_f64(2.5).unwrap())
+        );
+
+        assert_eq!(
+            value_to_json(&Value::Date(0, 1, 1, 0, 0, 0, 0), &plain),
+            Json::Null
+        );
+        assert_eq!(
+            value_to_json(
+                &Value::Date(2024, 2, 3, 4, 5, 6, 0),
+                &column(ColumnType::MYSQL_TYPE_DATE)
+            ),
+            Json::String("2024-02-03".into())
+        );
+        assert_eq!(
+            value_to_json(
+                &Value::Date(2024, 2, 3, 4, 5, 6, 0),
+                &column(ColumnType::MYSQL_TYPE_DATETIME)
+            ),
+            Json::String("2024-02-03 04:05:06".into())
+        );
+        assert_eq!(
+            value_to_json(
+                &Value::Date(2024, 2, 3, 4, 5, 6, 123),
+                &column(ColumnType::MYSQL_TYPE_DATETIME)
+            ),
+            Json::String("2024-02-03 04:05:06.000123".into())
+        );
+        assert_eq!(
+            value_to_json(&Value::Time(true, 1, 2, 3, 4, 5), &plain),
+            Json::String("-26:03:04.000005".into())
+        );
+    }
+
+    #[test]
+    fn bytes_serialize_by_column_type() {
+        let int = column(ColumnType::MYSQL_TYPE_LONG);
+        assert_eq!(
+            value_to_json(&Value::Bytes(b"42".to_vec()), &int),
+            Json::Number(42.into())
+        );
+        assert_eq!(
+            value_to_json(
+                &Value::Bytes((JS_MAX_SAFE_INTEGER + 1).to_string().into_bytes()),
+                &int
+            ),
+            Json::String((JS_MAX_SAFE_INTEGER + 1).to_string())
+        );
+        assert_eq!(
+            value_to_json(&Value::Bytes(u64::MAX.to_string().into_bytes()), &int),
+            Json::String(u64::MAX.to_string())
+        );
+        assert_eq!(
+            value_to_json(&Value::Bytes(b"not-a-number".to_vec()), &int),
+            Json::String("not-a-number".into())
+        );
+        assert_eq!(
+            value_to_json(
+                &Value::Bytes(b"42".to_vec()),
+                &column(ColumnType::MYSQL_TYPE_YEAR)
+            ),
+            Json::Number(42.into())
+        );
+
+        let float = column(ColumnType::MYSQL_TYPE_DOUBLE);
+        assert_eq!(
+            value_to_json(&Value::Bytes(b"1.25".to_vec()), &float),
+            Json::Number(Number::from_f64(1.25).unwrap())
+        );
+        assert_eq!(
+            value_to_json(&Value::Bytes(b"bad".to_vec()), &float),
+            Json::String("bad".into())
+        );
+        assert_eq!(
+            value_to_json(
+                &Value::Bytes(b"1.25".to_vec()),
+                &column(ColumnType::MYSQL_TYPE_FLOAT)
+            ),
+            Json::Number(Number::from_f64(1.25).unwrap())
+        );
+        assert_eq!(
+            value_to_json(
+                &Value::Bytes(vec![0, 255]),
+                &column(ColumnType::MYSQL_TYPE_BIT)
+            ),
+            Json::String("0x00ff".into())
+        );
+        assert_eq!(
+            value_to_json(
+                &Value::Bytes(vec![1, 2]),
+                &column(ColumnType::MYSQL_TYPE_GEOMETRY)
+            ),
+            Json::String("0x0102".into())
+        );
+        assert_eq!(
+            value_to_json(
+                &Value::Bytes(b"12.30".to_vec()),
+                &column(ColumnType::MYSQL_TYPE_DECIMAL)
+            ),
+            Json::String("12.30".into())
+        );
+        assert_eq!(
+            value_to_json(
+                &Value::Bytes(b"12.30".to_vec()),
+                &column(ColumnType::MYSQL_TYPE_NEWDECIMAL)
+            ),
+            Json::String("12.30".into())
+        );
+        for kind in [
+            ColumnType::MYSQL_TYPE_TINY_BLOB,
+            ColumnType::MYSQL_TYPE_MEDIUM_BLOB,
+            ColumnType::MYSQL_TYPE_LONG_BLOB,
+            ColumnType::MYSQL_TYPE_BLOB,
+        ] {
+            assert_eq!(
+                value_to_json(&Value::Bytes(vec![0, 255]), &binary_column(kind)),
+                Json::String("0x00ff".into())
+            );
+        }
+        assert_eq!(
+            value_to_json(
+                &Value::Bytes(b"text".to_vec()),
+                &column(ColumnType::MYSQL_TYPE_BLOB)
+            ),
+            Json::String("text".into())
+        );
+        for kind in [
+            ColumnType::MYSQL_TYPE_STRING,
+            ColumnType::MYSQL_TYPE_VAR_STRING,
+            ColumnType::MYSQL_TYPE_VARCHAR,
+        ] {
+            assert_eq!(
+                value_to_json(&Value::Bytes(vec![0, 255]), &binary_column(kind)),
+                Json::String("0x00ff".into())
+            );
+            assert_eq!(
+                value_to_json(&Value::Bytes(b"text".to_vec()), &column(kind)),
+                Json::String("text".into())
+            );
+        }
+    }
+
+    #[test]
+    fn sql_literals_quote_and_hex_escape() {
+        let plain = column(ColumnType::MYSQL_TYPE_LONG);
+        assert_eq!(value_to_sql_literal(&Value::NULL, &plain), "NULL");
+        assert_eq!(value_to_sql_literal(&Value::Int(-1), &plain), "-1");
+        assert_eq!(value_to_sql_literal(&Value::UInt(1), &plain), "1");
+        assert_eq!(value_to_sql_literal(&Value::Float(1.5), &plain), "1.5");
+        assert_eq!(value_to_sql_literal(&Value::Double(2.5), &plain), "2.5");
+        assert_eq!(
+            value_to_sql_literal(&Value::Float(f32::NAN), &plain),
+            "NULL"
+        );
+        assert_eq!(
+            value_to_sql_literal(&Value::Date(0, 1, 1, 0, 0, 0, 0), &plain),
+            "NULL"
+        );
+        assert_eq!(
+            value_to_sql_literal(
+                &Value::Date(2024, 1, 2, 3, 4, 5, 0),
+                &column(ColumnType::MYSQL_TYPE_DATE)
+            ),
+            "'2024-01-02'"
+        );
+        assert_eq!(
+            value_to_sql_literal(
+                &Value::Date(2024, 1, 2, 3, 4, 5, 0),
+                &column(ColumnType::MYSQL_TYPE_DATETIME)
+            ),
+            "'2024-01-02 03:04:05'"
+        );
+        assert_eq!(
+            value_to_sql_literal(
+                &Value::Date(2024, 1, 2, 3, 4, 5, 6),
+                &column(ColumnType::MYSQL_TYPE_DATETIME)
+            ),
+            "'2024-01-02 03:04:05.000006'"
+        );
+        assert_eq!(
+            value_to_sql_literal(&Value::Time(false, 0, 1, 2, 3, 0), &plain),
+            "'01:02:03'"
+        );
+        assert_eq!(
+            value_to_sql_literal(&Value::Bytes(b"42".to_vec()), &plain),
+            "42"
+        );
+        assert_eq!(
+            value_to_sql_literal(
+                &Value::Bytes(b"1.5".to_vec()),
+                &column(ColumnType::MYSQL_TYPE_DOUBLE)
+            ),
+            "1.5"
+        );
+        assert_eq!(
+            value_to_sql_literal(
+                &Value::Bytes(b"bad".to_vec()),
+                &column(ColumnType::MYSQL_TYPE_DOUBLE)
+            ),
+            "'bad'"
+        );
+        assert_eq!(
+            value_to_sql_literal(
+                &Value::Bytes(b"12.30".to_vec()),
+                &column(ColumnType::MYSQL_TYPE_DECIMAL)
+            ),
+            "'12.30'"
+        );
+        assert_eq!(
+            value_to_sql_literal(
+                &Value::Bytes(vec![0, 255]),
+                &column(ColumnType::MYSQL_TYPE_BIT)
+            ),
+            "0x00ff"
+        );
+        for kind in [
+            ColumnType::MYSQL_TYPE_TINY_BLOB,
+            ColumnType::MYSQL_TYPE_MEDIUM_BLOB,
+            ColumnType::MYSQL_TYPE_LONG_BLOB,
+            ColumnType::MYSQL_TYPE_BLOB,
+            ColumnType::MYSQL_TYPE_STRING,
+            ColumnType::MYSQL_TYPE_VAR_STRING,
+            ColumnType::MYSQL_TYPE_VARCHAR,
+        ] {
+            assert_eq!(
+                value_to_sql_literal(&Value::Bytes(vec![0, 255]), &binary_column(kind)),
+                "0x00ff",
+                "{kind:?}"
+            );
+        }
+        assert_eq!(
+            value_to_sql_literal(
+                &Value::Bytes(b"text".to_vec()),
+                &column(ColumnType::MYSQL_TYPE_BLOB)
+            ),
+            "'text'"
+        );
+
+        assert_eq!(quote_text("plain"), "'plain'");
+        assert_eq!(quote_text("O'Brien"), "'O''Brien'");
+        assert_eq!(quote_text("a\\b"), "CONVERT(0x615c62 USING utf8mb4)");
+        assert_eq!(quote_text("a\0b"), "CONVERT(0x610062 USING utf8mb4)");
+        assert_eq!(quote_text("a\u{1a}b"), "CONVERT(0x611a62 USING utf8mb4)");
+    }
+
+    #[test]
+    fn hex_decoding_handles_prefix_case_and_invalid_digits() {
+        assert_eq!(decode_hex_literal("0X00fF"), Some(vec![0, 255]));
+        assert_eq!(decode_hex_literal("0x"), Some(Vec::new()));
+        assert_eq!(decode_hex_literal("0xzz"), None);
+        assert_eq!(decode_hex_literal("0x0g"), None);
     }
 }

@@ -502,16 +502,8 @@ async fn load_row_key(
     table: &str,
 ) -> Result<Option<RowKey>, String> {
     let sql = ROW_KEY_SQL
-        .replace(
-            "{database}",
-            &crate::db::util::escape_json_value(&Value::String(database.to_string()))
-                .unwrap_or_else(|_| "''".into()),
-        )
-        .replace(
-            "{table}",
-            &crate::db::util::escape_json_value(&Value::String(table.to_string()))
-                .unwrap_or_else(|_| "''".into()),
-        );
+        .replace("{database}", &crate::db::util::escape_json_string(database))
+        .replace("{table}", &crate::db::util::escape_json_string(table));
     let outcome = run_query(
         lease,
         &sql,
@@ -541,19 +533,14 @@ async fn column_data_types(
     }
     let in_list = names
         .iter()
-        .map(|name| {
-            crate::db::util::escape_json_value(&Value::String((*name).clone()))
-                .unwrap_or_else(|_| "''".into())
-        })
+        .map(|name| crate::db::util::escape_json_string(name))
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!(
         "SELECT COLUMN_NAME, DATA_TYPE FROM information_schema.COLUMNS \
          WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {} AND COLUMN_NAME IN ({in_list})",
-        crate::db::util::escape_json_value(&Value::String(database.to_string()))
-            .unwrap_or_else(|_| "''".into()),
-        crate::db::util::escape_json_value(&Value::String(table.to_string()))
-            .unwrap_or_else(|_| "''".into())
+        crate::db::util::escape_json_string(database),
+        crate::db::util::escape_json_string(table)
     );
     let outcome = run_query(
         lease,
@@ -686,10 +673,11 @@ mod tests {
         ));
 
         let types = HashMap::from([("blob".to_string(), "blob".to_string())]);
-        assert!(matches!(
-            coerce_binary(&json!("0x6869"), types.get("blob")),
-            Literal::Bytes(_)
-        ));
+        let bytes = coerce_binary(&json!("0x6869"), types.get("blob"));
+        assert!(matches!(bytes, Literal::Bytes(_)));
+        if let Literal::Bytes(bytes) = bytes {
+            assert_eq!(bytes, vec![0x68, 0x69]);
+        }
         assert!(matches!(
             coerce_binary(&json!("plain"), types.get("blob")),
             Literal::Text(_)
@@ -725,5 +713,76 @@ mod tests {
         assert_eq!(echo_statements(&["SELECT 1".into()], 1), "SELECT 1");
         let echo = echo_statements(&["SELECT 1".into(), "SELECT 2".into()], 4);
         assert!(echo.contains("2 more statement(s) omitted"), "{echo}");
+    }
+
+    #[test]
+    fn literals_render_each_json_shape() {
+        assert_eq!(Literal::Null.render(), "NULL");
+        assert_eq!(Literal::Bool(true).render(), "1");
+        assert_eq!(Literal::Bool(false).render(), "0");
+        assert_eq!(Literal::Number(json!(7)).render(), "7");
+        assert_eq!(Literal::Text("O'Brien".into()).render(), "'O''Brien'");
+        assert_eq!(
+            Literal::Text("back\\slash".into()).render(),
+            "CONVERT(0x6261636b5c736c617368 USING utf8mb4)"
+        );
+        assert_eq!(Literal::Bytes(vec![0, 255]).render(), "0x00ff");
+    }
+
+    #[test]
+    fn row_keys_require_complete_non_null_columns() {
+        let key = RowKey {
+            columns: vec!["id".into(), "tenant".into()],
+            kind: "primary".into(),
+        };
+        let full = json!({"ID": 1, "Tenant": "a"}).as_object().unwrap().clone();
+        assert!(check_row_key(Some(&key), &full).unwrap());
+
+        let missing = json!({"id": 1}).as_object().unwrap().clone();
+        let error = check_row_key(Some(&key), &missing).unwrap_err();
+        assert!(error.contains("id, tenant"), "{error}");
+        let null = json!({"id": null, "tenant": "a"})
+            .as_object()
+            .unwrap()
+            .clone();
+        assert!(
+            check_row_key(Some(&key), &null)
+                .unwrap_err()
+                .contains("NULL")
+        );
+
+        let empty = serde_json::Map::new();
+        assert!(check_row_key(None, &empty).is_err());
+        assert!(!check_row_key(None, &full).unwrap());
+    }
+
+    #[test]
+    fn binary_coercion_requires_a_binary_column_and_hex_text() {
+        for kind in BINARY_DATA_TYPES {
+            let types = HashMap::from([("col".to_string(), kind.to_string())]);
+            assert!(
+                matches!(
+                    coerce_binary(&json!("0x00ff"), types.get("col")),
+                    Literal::Bytes(bytes) if bytes == vec![0, 255]
+                ),
+                "{kind}"
+            );
+        }
+        let text_type = HashMap::from([("col".to_string(), "varchar".to_string())]);
+        assert!(matches!(
+            coerce_binary(&json!("0x00ff"), text_type.get("col")),
+            Literal::Text(_)
+        ));
+        assert!(matches!(coerce_binary(&json!(7), None), Literal::Number(_)));
+    }
+
+    #[test]
+    fn row_operation_errors_report_messages_and_timeouts() {
+        let timeout = RowOpError::Timeout("slow".into());
+        assert_eq!(timeout.message(), "slow");
+        assert!(timeout.timed_out());
+        let other = RowOpError::Other("bad".into());
+        assert_eq!(other.message(), "bad");
+        assert!(!other.timed_out());
     }
 }

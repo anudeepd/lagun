@@ -525,3 +525,309 @@ impl std::fmt::Display for AcquireError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::CryptoConfig;
+    use crate::models::{SessionCreate, SessionRead};
+    use std::path::PathBuf;
+
+    fn config() -> Config {
+        Config {
+            db_path: PathBuf::from(":memory:"),
+            sqlite_busy: Duration::from_millis(10),
+            sqlite_pool_size: 1,
+            audit_warning_interval: Duration::from_secs(60),
+            pool_max_size: 2,
+            global_connection_limit: 10,
+            acquire_timeout: Duration::from_millis(20),
+            pool_idle: Duration::from_secs(900),
+            pool_reap_interval: Duration::from_secs(60),
+            pool_close_grace: Duration::from_millis(20),
+            db_healthcheck_interval: Duration::from_secs(30),
+            query_max_runtime: Duration::from_secs(30),
+            query_max_result_rows: 1_000_000,
+            export_max_runtime: Duration::from_secs(300),
+            export_max_concurrency: 3,
+            export_queue_timeout: Duration::from_secs(10),
+            bulk_max_statements: 3000,
+            bulk_max_body_bytes: 2 * 1024 * 1024,
+            bulk_max_statement_bytes: 64 * 1024,
+            bulk_lock_wait_timeout: 5,
+            bulk_max_runtime: Duration::from_secs(120),
+            import_max_file_bytes: 1024,
+            import_max_runtime: Duration::from_secs(900),
+            import_max_batch_bytes: 512 * 1024,
+            import_max_statement_bytes: 64 * 1024 * 1024,
+            allowed_db_hosts: Vec::new(),
+            ldap: None,
+            log_file: None,
+            dev: false,
+            static_dir: None,
+            crypto: CryptoConfig {
+                keyring_service: "lagun-pool-test".into(),
+                keyring_account: "unused".into(),
+                fallback_key_path: PathBuf::from("unused"),
+                disable_keyring: true,
+            },
+        }
+    }
+
+    async fn test_store(directory: &std::path::Path) -> Store {
+        let crypto = crate::crypto::Crypto::new(CryptoConfig {
+            keyring_service: "lagun-pool-test".into(),
+            keyring_account: "unused".into(),
+            fallback_key_path: directory.join("master.key"),
+            disable_keyring: true,
+        });
+        Store::open(
+            &directory.join("lagun.db"),
+            crypto,
+            Duration::from_millis(10),
+            1,
+        )
+        .await
+        .unwrap()
+    }
+
+    fn session_spec() -> SessionRead {
+        SessionRead {
+            id: "session".into(),
+            name: "Saved".into(),
+            host: "127.0.0.1".into(),
+            port: 1,
+            username: "dev".into(),
+            default_db: None,
+            query_limit: 100,
+            ssl_enabled: false,
+            selected_databases: Vec::new(),
+            managed_selected_databases: Vec::new(),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            managed: false,
+            is_default: false,
+        }
+    }
+
+    async fn add_session(store: &Store, host: &str, port: i64) {
+        store
+            .create_session(
+                &SessionCreate {
+                    name: "Saved".into(),
+                    host: host.into(),
+                    port,
+                    username: "dev".into(),
+                    password: "secret".into(),
+                    default_db: None,
+                    query_limit: 100,
+                    ssl_enabled: true,
+                    selected_databases: Vec::new(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn session_spec_and_probe_options_cover_ssl_and_empty_database() {
+        let spec = SessionSpec::from_session(&session_spec(), "secret".into());
+        assert_eq!(spec.default_db, None);
+        assert!(!spec.ssl_enabled);
+        let _ = spec.opts(&config());
+        let mut tls = session_spec();
+        tls.default_db = Some(String::new());
+        tls.ssl_enabled = true;
+        let spec = SessionSpec::from_session(&tls, "secret".into());
+        assert_eq!(spec.default_db, None);
+        assert!(spec.ssl_enabled);
+        let _ = spec.opts(&config());
+        let _ = probe_opts("localhost", 3306, "dev", "secret", false);
+        let _ = probe_opts("localhost", 3306, "dev", "secret", true);
+        assert!(now_millis() > 0);
+    }
+
+    #[test]
+    fn acquire_errors_render_and_map_to_api_errors() {
+        let capacity = AcquireError::Capacity;
+        assert_eq!(capacity.to_string(), crate::error::CAPACITY_MESSAGE);
+        let connection = AcquireError::Connection(DatabaseConnectionError {
+            session_name: "s".into(),
+            host: "h".into(),
+            port: 1,
+            username: "u".into(),
+            cause: "c".into(),
+        });
+        assert!(connection.to_string().contains("Could not connect"));
+        let api: crate::error::ApiError = capacity.into();
+        assert_eq!(api.status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        let api: crate::error::ApiError = connection.into();
+        assert_eq!(api.status, axum::http::StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn pools_are_cached_reaped_and_closed() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = test_store(directory.path()).await;
+        add_session(&store, "127.0.0.1", 1).await;
+        let session = store.list_sessions().await.unwrap()[0].id.clone();
+        let registry = PoolRegistry::new(std::sync::Arc::new(config()), store.clone());
+
+        assert!(registry.get_pool("missing", None).await.is_err());
+        assert!(registry.kill_thread("missing", 1).await.is_err());
+        assert!(registry.connect_control("missing").await.is_err());
+        let first = registry.get_pool(&session, None).await.unwrap();
+        assert_eq!(first.name(), "Saved");
+        assert_eq!(first.host(), "127.0.0.1");
+        assert_eq!(first.port(), 1);
+        assert_eq!(first.username(), "dev");
+        assert_eq!(first.active(), 0);
+        let second = registry.get_pool(&session, None).await.unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(registry.active_query_count(), 0);
+
+        // An idle pool is reaped once the idle threshold is met.
+        std::thread::sleep(Duration::from_millis(2));
+        let mut zero_idle = config();
+        zero_idle.pool_idle = Duration::ZERO;
+        let registry_zero = PoolRegistry::new(std::sync::Arc::new(zero_idle), store.clone());
+        let pool = registry_zero.get_pool(&session, None).await.unwrap();
+        pool.last_used_millis
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        registry_zero.reap_once().await;
+        assert!(registry_zero.pools.get(&session).is_none());
+        // Reaping again with nothing present is a no-op.
+        registry_zero.reap_once().await;
+
+        // An active or closing pool is skipped by the reaper.
+        let registry_idle = PoolRegistry::new(std::sync::Arc::new(config()), store.clone());
+        let active = registry_idle.get_pool(&session, None).await.unwrap();
+        active
+            .last_used_millis
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        active.active.store(1, std::sync::atomic::Ordering::Relaxed);
+        let mut zero = config();
+        zero.pool_idle = Duration::ZERO;
+        // Rebuild with zero idle to force the age test.
+        let registry_idle = PoolRegistry::new(std::sync::Arc::new(zero), store.clone());
+        let active = registry_idle.get_pool(&session, None).await.unwrap();
+        active
+            .last_used_millis
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        active.active.store(1, std::sync::atomic::Ordering::Relaxed);
+        registry_idle.reap_once().await;
+        assert!(registry_idle.pools.contains_key(&session));
+        active.active.store(0, std::sync::atomic::Ordering::Relaxed);
+        active
+            .closing
+            .store(true, std::sync::atomic::Ordering::Release);
+        registry_idle.reap_once().await;
+        assert!(registry_idle.pools.contains_key(&session));
+
+        // close_pool removes the cached entry even when it has active ids.
+        active.active_ids.lock().insert(99);
+        registry_idle.close_pool(&session).await;
+        assert!(registry_idle.pools.get(&session).is_none());
+        registry_idle.close_pool(&session).await;
+
+        registry.close_all().await;
+        assert!(registry.pools.is_empty());
+        let handle = registry.start_reaper();
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn closed_stores_and_disallowed_hosts_fail_get_pool() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = test_store(directory.path()).await;
+        add_session(&store, "outside.test", 1).await;
+        let session = store.list_sessions().await.unwrap()[0].id.clone();
+        let mut restricted = config();
+        restricted.allowed_db_hosts = vec!["allowed.test".into()];
+        let registry = PoolRegistry::new(std::sync::Arc::new(restricted), store.clone());
+        let error = match registry.get_pool(&session, None).await {
+            Ok(_) => panic!("disallowed host must fail"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("not allowed"));
+
+        store.close().await;
+        let registry = PoolRegistry::new(std::sync::Arc::new(config()), store);
+        assert!(registry.get_pool(&session, None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn closing_cached_corrupt_and_unreachable_pools_are_handled() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = test_store(directory.path()).await;
+        add_session(&store, "127.0.0.1", 1).await;
+        let session = store.list_sessions().await.unwrap()[0].id.clone();
+        let registry = PoolRegistry::new(std::sync::Arc::new(config()), store);
+
+        let first = registry.get_pool(&session, None).await.unwrap();
+        first
+            .closing
+            .store(true, std::sync::atomic::Ordering::Release);
+        let second = registry.get_pool(&session, None).await.unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(!second.closing());
+        assert_eq!(registry.pools.len(), 1);
+
+        // A closing cached pool is replaced before the acquire attempts a
+        // checkout; the unreachable host then surfaces a connection error.
+        second
+            .closing
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(registry.acquire(&session, None).await.is_err());
+
+        // Unreachable control connections surface as connection errors.
+        assert!(registry.connect_control(&session).await.is_err());
+        assert!(registry.kill_thread(&session, 1).await.is_err());
+
+        // A password that cannot be decrypted fails pool creation.
+        let pool = sqlx::SqlitePool::connect(&format!(
+            "sqlite://{}",
+            directory.path().join("lagun.db").display()
+        ))
+        .await
+        .unwrap();
+        sqlx::query("UPDATE sessions SET password_enc = 'not-a-token' WHERE id = ?")
+            .bind(&session)
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        registry.pools.clear();
+        assert!(registry.get_pool(&session, None).await.is_err());
+
+        let connection = DatabaseConnectionError {
+            session_name: "s".into(),
+            host: "h".into(),
+            port: 1,
+            username: "u".into(),
+            cause: "c".into(),
+        };
+        assert!(matches!(
+            AcquireError::from(connection),
+            AcquireError::Connection(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn acquire_without_global_capacity_returns_capacity_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = test_store(directory.path()).await;
+        add_session(&store, "127.0.0.1", 1).await;
+        let session = store.list_sessions().await.unwrap()[0].id.clone();
+        let mut no_capacity = config();
+        no_capacity.global_connection_limit = 0;
+        no_capacity.acquire_timeout = Duration::from_millis(5);
+        let registry = PoolRegistry::new(std::sync::Arc::new(no_capacity), store);
+        let error = match registry.acquire(&session, None).await {
+            Ok(_) => panic!("acquire must fail without global capacity"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, AcquireError::Capacity));
+    }
+}

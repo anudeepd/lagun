@@ -515,16 +515,6 @@ async fn stream_on_lease(
         if buffer.len() >= EXPORT_STREAM_CHARS {
             flush_buffer(&mut buffer, request, sender, &csv).await?;
         }
-        if format == Format::DeleteInsert
-            && request.insert_mode == "batch"
-            && rows_in_statement == request.batch_size as usize
-        {
-            // The DELETE rows were already emitted; batch INSERT emission is
-            // handled below from the buffered row values. To keep the stream
-            // bounded, this implementation emits single-row INSERT statements
-            // in batch mode for SQL correctness.
-            rows_in_statement = 0;
-        }
     }
     if rows_in_statement > 0 {
         buffer.push_str(";\n");
@@ -1015,8 +1005,7 @@ fn validate_raw_export_sql(
 }
 
 fn sql_string(value: &str) -> String {
-    crate::db::util::escape_json_value(&Value::String(value.to_string()))
-        .unwrap_or_else(|_| "''".to_string())
+    crate::db::util::escape_json_string(value)
 }
 
 fn safe_filename_part(value: &str) -> String {
@@ -1084,6 +1073,24 @@ mod tests {
         valid.format = "csv".into();
         valid.csv_encoding = "ascii".into();
         assert!(validate_request(&valid).is_ok());
+        let mut no_quote = base_request();
+        no_quote.format = "csv".into();
+        no_quote.csv_quotechar.clear();
+        assert!(validate_request(&no_quote).is_ok());
+        let mut too_many_keys = base_request();
+        too_many_keys.pk_values = Some(
+            (0..=MAX_PK_ROWS)
+                .map(|index| json!({"id": index}).as_object().expect("object").clone())
+                .collect(),
+        );
+        assert!(validate_request(&too_many_keys).is_err());
+        let mut too_many_columns = base_request();
+        too_many_columns.pk_values = Some(vec![
+            (0..=MAX_PK_COLUMNS)
+                .map(|index| (format!("c{index}"), json!(index)))
+                .collect(),
+        ]);
+        assert!(validate_request(&too_many_columns).is_err());
 
         for (index, mutate) in [
             |request: &mut ExportRequest| request.format = "xml".into(),
@@ -1198,6 +1205,7 @@ mod tests {
             assert!(validate_raw_export_sql(sql, &open).is_err(), "{sql}");
         }
         assert!(validate_raw_export_sql("SELECT SLEEP FROM items", &open).is_ok());
+        assert!(validate_raw_export_sql("SELECT 1 INTO @x", &open).is_ok());
 
         let scoped = session(&["app"], false, Some("app"));
         assert!(validate_raw_export_sql("SELECT * FROM app.items", &scoped).is_ok());
@@ -1214,5 +1222,169 @@ mod tests {
         assert_eq!(safe_filename_part(""), "export");
         assert_eq!(safe_filename_part("!!!"), "___");
         assert_eq!(sql_string("O'Brien"), "'O''Brien'");
+    }
+
+    #[test]
+    fn csv_writer_quotes_escapes_and_terminates_fields() {
+        let mut request = base_request();
+        request.csv_delimiter = ",".into();
+        request.csv_quotechar = "\"".into();
+        request.csv_escapechar = "\"".into();
+        request.csv_lineterminator = "\n".into();
+        let writer = CsvWriter::new(&request);
+        assert_eq!(writer.render("plain"), "\"plain\"");
+        assert_eq!(writer.render("a\"b"), "\"a\"\"b\"");
+        assert_eq!(writer.render("a,b"), "\"a,b\"");
+
+        request.csv_escapechar = "\\".into();
+        let writer = CsvWriter::new(&request);
+        assert_eq!(writer.render("a\"b"), "\"a\\\"b\"");
+        assert_eq!(writer.render("a\\b"), "\"a\\\\b\"");
+
+        request.csv_quotechar = String::new();
+        let writer = CsvWriter::new(&request);
+        assert_eq!(writer.render("a,b"), "a\\,b");
+        assert_eq!(writer.render("a\\b"), "a\\\\b");
+        assert_eq!(writer.render("a\nb"), "a\\\nb");
+        assert_eq!(writer.render("plain"), "plain");
+
+        request.csv_escapechar = String::new();
+        let writer = CsvWriter::new(&request);
+        assert_eq!(writer.render("a,b"), "a\\,b");
+    }
+
+    #[test]
+    fn csv_fields_neutralize_spreadsheet_formulas_only() {
+        assert_eq!(neutralize_csv(""), "");
+        assert_eq!(neutralize_csv("plain"), "plain");
+        assert_eq!(neutralize_csv("=1+1"), "'=1+1");
+        assert_eq!(neutralize_csv("+42"), "+42");
+        assert_eq!(neutralize_csv("-42.5"), "-42.5");
+        assert_eq!(neutralize_csv("-INF"), "-INF");
+        assert_eq!(neutralize_csv("+inf"), "+inf");
+        assert_eq!(neutralize_csv("+INF"), "+INF");
+        assert_eq!(neutralize_csv("+nan"), "+nan");
+        assert_eq!(neutralize_csv("NaN"), "NaN");
+        assert_eq!(neutralize_csv("@cmd"), "'@cmd");
+        assert_eq!(neutralize_csv("\tvalue"), "'\tvalue");
+        assert_eq!(neutralize_csv("\rvalue"), "'\rvalue");
+        assert_eq!(neutralize_csv("-=cmd"), "'-=cmd");
+    }
+
+    #[tokio::test]
+    async fn buffers_flush_with_encoding_and_disconnect_errors() {
+        let (sender, mut receiver) = mpsc::channel(8);
+        let mut request = base_request();
+        request.format = "csv".into();
+        request.csv_encoding = "ascii".into();
+        let csv = CsvWriter::new(&request);
+        let mut buffer = "héllo".to_string();
+        flush_buffer(&mut buffer, &request, &sender, &csv)
+            .await
+            .unwrap();
+        assert!(buffer.is_empty());
+        let sent = receiver.recv().await.unwrap().unwrap();
+        assert_eq!(&sent[..], b"h?llo");
+
+        let mut buffer = String::new();
+        flush_buffer(&mut buffer, &request, &sender, &csv)
+            .await
+            .unwrap();
+        assert!(receiver.try_recv().is_err());
+
+        let mut buffer = "text".to_string();
+        send_text(&sender, "header").await.unwrap();
+        flush_buffer(&mut buffer, &request, &sender, &csv)
+            .await
+            .unwrap();
+        assert_eq!(&receiver.recv().await.unwrap().unwrap()[..], b"header");
+        assert_eq!(&receiver.recv().await.unwrap().unwrap()[..], b"text");
+
+        // A non-CSV export keeps Unicode unchanged.
+        request.format = "insert".into();
+        let mut buffer = "héllo".to_string();
+        flush_buffer(&mut buffer, &request, &sender, &csv)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&receiver.recv().await.unwrap().unwrap()),
+            "héllo"
+        );
+
+        drop(receiver);
+        assert!(send_bytes(&sender, Bytes::from_static(b"x")).await.is_err());
+        assert!(send_text(&sender, "x").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn deadline_helper_reports_timeouts_and_mysql_errors() {
+        let okay = run_with_deadline(
+            async { Ok::<_, mysql_async::Error>(7) },
+            Instant::now() + Duration::from_secs(1),
+            0,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(okay, 7);
+
+        let zero = run_with_deadline(
+            async { Ok::<_, mysql_async::Error>(1) },
+            Instant::now(),
+            3,
+            Duration::from_secs(2),
+        )
+        .await;
+        match zero {
+            Err(ExportError::Timeout(message)) => {
+                assert!(message.contains("2-second"), "{message}");
+                assert!(message.contains("after 3 rows"), "{message}");
+            }
+            other => panic!("expected timeout, got {other:?}"),
+        }
+
+        let pending = run_with_deadline(
+            std::future::pending::<mysql_async::Result<()>>(),
+            Instant::now() + Duration::from_millis(5),
+            0,
+            Duration::from_secs(1),
+        )
+        .await;
+        assert!(matches!(pending, Err(ExportError::Timeout(_))));
+
+        let failed = run_with_deadline(
+            async {
+                Err::<(), _>(mysql_async::Error::Other(Box::new(std::io::Error::other(
+                    "boom",
+                ))))
+            },
+            Instant::now() + Duration::from_secs(1),
+            0,
+            Duration::from_secs(1),
+        )
+        .await;
+        let message = match failed {
+            Err(ExportError::Other(message)) => message,
+            other => panic!("expected mysql error, got {other:?}"),
+        };
+        assert!(message.contains("boom"));
+    }
+
+    #[test]
+    fn batch_inserts_and_short_export_error_messages() {
+        let mut buffer = String::new();
+        append_batch_insert(
+            &mut buffer,
+            "`t`",
+            "`a`, `b`",
+            &["1, 'x'".into(), "2, 'y'".into()],
+        );
+        assert_eq!(
+            buffer,
+            "INSERT INTO `t` (`a`, `b`) VALUES\n(1, 'x'),\n(2, 'y');\n"
+        );
+        assert_eq!(busy_export().status, StatusCode::SERVICE_UNAVAILABLE);
+        let export_error = ExportError::Other("bad".into());
+        assert!(format!("{export_error:?}").contains("Other"));
     }
 }

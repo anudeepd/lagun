@@ -550,7 +550,7 @@ async fn import_csv_inner(
             }
             Err(ExecFailure::Mysql(message)) => return Err(ImportFailure::Other(message)),
             Err(ExecFailure::Cancelled) => {
-                return Err(ImportFailure::Other("Query cancelled".to_string()));
+                unreachable!("imports do not register cancellable executions")
             }
         }
         if eof {
@@ -712,8 +712,7 @@ async fn import_dump(
                 break;
             }
             Err(ExecFailure::Cancelled) => {
-                error = Some("Query cancelled".to_string());
-                break;
+                unreachable!("imports do not register cancellable executions")
             }
         }
     }
@@ -937,8 +936,7 @@ fn quote(name: &str) -> Result<String, ImportFailure> {
 }
 
 fn literal(value: &str) -> String {
-    crate::db::util::escape_json_value(&Value::String(value.to_string()))
-        .unwrap_or_else(|_| "NULL".to_string())
+    crate::db::util::escape_json_string(value)
 }
 
 fn blocking<T>(operation: impl FnOnce() -> T) -> T {
@@ -1083,12 +1081,37 @@ mod tests {
     }
 
     #[test]
+    fn csv_io_errors_are_reported_as_client_errors() {
+        struct FailingReader;
+        impl Read for FailingReader {
+            fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("disk failed"))
+            }
+        }
+        let mut reader: csv::Reader<Box<dyn Read + Send>> = csv::ReaderBuilder::new()
+            .has_headers(false)
+            .from_reader(Box::new(FailingReader));
+        assert!(matches!(
+            read_record(&mut reader),
+            Err(ImportFailure::Api(_))
+        ));
+        let mut reader: csv::Reader<Box<dyn Read + Send>> = csv::ReaderBuilder::new()
+            .has_headers(false)
+            .from_reader(Box::new(FailingReader));
+        assert!(matches!(
+            read_batch(&mut reader, None, 10, 1024),
+            Err(ImportFailure::Api(_))
+        ));
+    }
+
+    #[test]
     fn statement_use_and_preview_cover_identifier_shapes() {
         assert_eq!(statement_kind_use("USE app"), Some("app".to_string()));
         assert_eq!(statement_kind_use("use `app`"), Some("app".to_string()));
         assert_eq!(statement_kind_use("USE"), None);
         assert_eq!(statement_kind_use("SELECT 1"), None);
         assert_eq!(statement_kind_use("USE 'app'"), None);
+        assert_eq!(statement_kind_use(""), None);
 
         assert_eq!(statement_preview("SELECT   1"), "SELECT 1");
         let long = "word ".repeat(200);
@@ -1104,5 +1127,197 @@ mod tests {
         assert_eq!(literal("O'Brien"), "'O''Brien'");
         assert_eq!(literal("line\nbreak"), "'line\nbreak'");
         assert!(literal("back\\slash").starts_with("CONVERT(0x"));
+    }
+
+    fn config() -> ImportConfig {
+        serde_json::from_value(serde_json::json!({
+            "database": "app", "table": "items", "format": "csv"
+        }))
+        .unwrap()
+    }
+
+    fn staged(contents: &[u8]) -> NamedTempFile {
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(contents).unwrap();
+        file.flush().unwrap();
+        file
+    }
+
+    #[test]
+    fn validate_config_rejects_every_invalid_shape() {
+        assert!(validate_config(&config()).is_ok());
+        let cases: Vec<fn(&mut ImportConfig)> = vec![
+            |config| config.format = "xml".into(),
+            |config| config.database = "  ".into(),
+            |config| config.table = None,
+            |config| config.table = Some(String::new()),
+            |config| config.delimiter = String::new(),
+            |config| config.delimiter = "ab".into(),
+            |config| config.quotechar = "ab".into(),
+            |config| config.escapechar = "ab".into(),
+            |config| {
+                config.delimiter = ",".into();
+                config.quotechar = ",".into();
+            },
+            |config| {
+                config.delimiter = ",".into();
+                config.escapechar = ",".into();
+            },
+            |config| config.batch_size = 0,
+            |config| config.batch_size = 10_001,
+            |config| config.strategy = "upsert".into(),
+            |config| config.encoding = "made-up".into(),
+        ];
+        for (index, mutate) in cases.into_iter().enumerate() {
+            let mut config = config();
+            mutate(&mut config);
+            assert!(validate_config(&config).is_err(), "case {index}");
+        }
+        // A dump import does not require a table or CSV-specific differences.
+        let mut empty_chars = config();
+        empty_chars.format = "csv".into();
+        empty_chars.quotechar.clear();
+        empty_chars.escapechar.clear();
+        assert!(validate_config(&empty_chars).is_ok());
+        let mut same_chars = config();
+        same_chars.quotechar = "'".into();
+        same_chars.escapechar = "'".into();
+        assert!(validate_config(&same_chars).is_ok());
+        let mut dump = config();
+        dump.format = "mysql_dump".into();
+        dump.table = None;
+        dump.delimiter = "|".into();
+        dump.quotechar = "|".into();
+        assert!(validate_config(&dump).is_ok());
+    }
+
+    #[test]
+    fn csv_preview_truncates_and_names_columns() {
+        let file = staged(b"id,name\n1,\"Widget, Deluxe\"\n2,Plain\n");
+        let preview = preview_csv(&config(), &file).unwrap();
+        assert_eq!(preview.columns, ["id", "name"]);
+        assert_eq!(preview.rows[0], ["1", "Widget, Deluxe"]);
+        assert_eq!(preview.total_lines_sampled, 2);
+        assert_eq!(preview.format, "csv");
+
+        let mut no_header = config();
+        no_header.first_row_header = false;
+        let preview = preview_csv(&no_header, &file).unwrap();
+        assert_eq!(preview.columns, ["col_1", "col_2"]);
+        assert_eq!(preview.rows.len(), 3);
+
+        let long = format!("id\n{}\n", "x".repeat(PREVIEW_CELL_CHARS + 5));
+        let preview = preview_csv(&config(), &staged(long.as_bytes())).unwrap();
+        assert!(preview.rows[0][0].ends_with('…'));
+
+        let many = format!(
+            "id\n{}",
+            (0..20).map(|i| format!("{i}\n")).collect::<String>()
+        );
+        let preview = preview_csv(&config(), &staged(many.as_bytes())).unwrap();
+        assert_eq!(preview.rows.len(), 10);
+        assert_eq!(preview.total_lines_sampled, 10);
+
+        assert!(preview_csv(&config(), &staged(b"")).is_err());
+    }
+
+    #[test]
+    fn csv_reader_honours_quoting_and_escape_options() {
+        let file = staged(b"a;b\n1;2\n");
+        let mut config = config();
+        config.delimiter = ";".into();
+        let mut reader = csv_reader(&file, &config).unwrap();
+        let record = reader.records().next().unwrap().unwrap();
+        assert_eq!(&record[0], "a");
+
+        config.quotechar = String::new();
+        config.escapechar = String::new();
+        let mut reader = csv_reader(&file, &config).unwrap();
+        assert_eq!(&reader.records().next().unwrap().unwrap()[1], "b");
+
+        config.quotechar = "'".into();
+        config.escapechar = "'".into();
+        let mut reader = csv_reader(&file, &config).unwrap();
+        assert_eq!(&reader.records().next().unwrap().unwrap()[0], "a");
+
+        config.encoding = "not-an-encoding".into();
+        assert!(csv_reader(&file, &config).is_err());
+        assert!(open_text_reader(&file, "utf-16le").is_ok());
+        assert!(open_text_reader(&file, "bogus").is_err());
+    }
+
+    #[test]
+    fn dump_preview_lists_statements_and_reports_parse_errors() {
+        let file = staged(b"SELECT 1;\nSELECT 2;\n");
+        let mut config = config();
+        config.format = "mysql_dump".into();
+        config.table = None;
+        let preview = preview_dump(&config, &file).unwrap();
+        assert_eq!(preview.statements.len(), 2);
+        assert_eq!(preview.statements[0].line, 1);
+        assert_eq!(preview.statements[0].sql, "SELECT 1");
+        assert_eq!(preview.format, "mysql_dump");
+        assert!(preview.columns.is_empty());
+
+        assert!(preview_dump(&config, &staged(b"SELECT 'unterminated")).is_err());
+        let preview = preview_dump(&config, &staged(b"")).unwrap();
+        assert!(preview.statements.is_empty());
+    }
+
+    #[tokio::test]
+    async fn blocking_helper_works_on_the_current_thread_runtime() {
+        assert_eq!(blocking(|| 7), 7);
+        assert!(
+            remaining(
+                Instant::now() - Duration::from_secs(1),
+                Duration::from_secs(2)
+            ) >= Duration::from_millis(100)
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn blocking_helper_runs_inline_without_a_blocking_pool() {
+        assert_eq!(blocking(|| 9), 9);
+    }
+
+    #[test]
+    fn import_failures_map_to_api_errors() {
+        let api: ApiError = ImportFailure::Api(ApiError::bad_request("bad")).into();
+        assert_eq!(api.status, axum::http::StatusCode::BAD_REQUEST);
+        let timeout: ApiError = ImportFailure::Timeout("slow".into()).into();
+        assert_eq!(
+            timeout.status,
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(timeout.to_string(), "slow");
+        let other: ApiError = ImportFailure::Other("failed".into()).into();
+        assert_eq!(other.to_string(), "failed");
+        assert!(format!("{:?}", ImportFailure::Other("x".into())).contains("Other"));
+    }
+
+    #[test]
+    fn dump_scope_covers_database_ddl_and_unqualified_targets() {
+        let scope: HashSet<String> = ["app".to_string()].into_iter().collect();
+        let mut current = "app".to_string();
+        assert!(
+            check_dump_scope("DROP SCHEMA other", &mut current, Some(&scope))
+                .unwrap()
+                .contains("other")
+        );
+        assert!(check_dump_scope("DROP SCHEMA app", &mut current, Some(&scope)).is_none());
+        assert!(
+            check_dump_scope("CREATE DATABASE ", &mut current, Some(&scope))
+                .unwrap()
+                .contains("dynamic SQL")
+        );
+        current = "app".to_string();
+        assert!(check_dump_scope("INSERT INTO t VALUES (1)", &mut current, Some(&scope)).is_none());
+        assert!(check_dump_scope("DELETE FROM t WHERE id=1", &mut current, Some(&scope)).is_none());
+        // A statement with only exempt references passes.
+        assert!(check_dump_scope("SELECT * FROM sys.x", &mut current, Some(&scope)).is_none());
+        // Called without scope, USE still updates the current database.
+        let mut current = "app".to_string();
+        assert!(check_dump_scope("USE reporting", &mut current, None).is_none());
+        assert_eq!(current, "reporting");
     }
 }

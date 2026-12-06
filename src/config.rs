@@ -332,3 +332,293 @@ impl Config {
         &self.crypto.fallback_key_path
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+
+    use serial_test::serial;
+
+    use super::*;
+
+    const CONFIG_ENV: &[&str] = &[
+        "HOME",
+        "LAGUN_DB",
+        "LAGUN_LDAP_CONFIG",
+        "LAGUN_ADMIN_USERS",
+        "LAGUN_AUTH_USER_HEADER",
+        "LAGUN_TRUSTED_PROXIES",
+        "LAGUN_CONNECTIONS_CONFIG",
+        "LAGUN_STATIC_DIR",
+        "LAGUN_SQLITE_BUSY_SECONDS",
+        "LAGUN_SQLITE_POOL_SIZE",
+        "LAGUN_AUDIT_WRITE_WARNING_INTERVAL_SECONDS",
+        "LAGUN_DB_POOL_MAX_SIZE",
+        "LAGUN_DB_GLOBAL_CONNECTION_LIMIT",
+        "LAGUN_DB_ACQUIRE_TIMEOUT_SECONDS",
+        "LAGUN_DB_POOL_IDLE_SECONDS",
+        "LAGUN_DB_POOL_REAP_INTERVAL_SECONDS",
+        "LAGUN_DB_POOL_CLOSE_GRACE_SECONDS",
+        "LAGUN_DB_HEALTHCHECK_SECONDS",
+        "LAGUN_QUERY_MAX_RUNTIME_SECONDS",
+        "LAGUN_QUERY_MAX_RESULT_ROWS",
+        "LAGUN_EXPORT_MAX_RUNTIME_SECONDS",
+        "LAGUN_EXPORT_MAX_CONCURRENCY",
+        "LAGUN_EXPORT_QUEUE_TIMEOUT_SECONDS",
+        "LAGUN_BULK_MAX_STATEMENTS",
+        "LAGUN_BULK_MAX_BODY_BYTES",
+        "LAGUN_BULK_MAX_STATEMENT_BYTES",
+        "LAGUN_BULK_LOCK_WAIT_TIMEOUT_SECONDS",
+        "LAGUN_BULK_MAX_RUNTIME_SECONDS",
+        "LAGUN_IMPORT_MAX_FILE_BYTES",
+        "LAGUN_IMPORT_MAX_RUNTIME_SECONDS",
+        "LAGUN_IMPORT_MAX_BATCH_BYTES",
+        "LAGUN_IMPORT_MAX_STATEMENT_BYTES",
+        "LAGUN_ALLOWED_DB_HOSTS",
+        "LAGUN_LOG_FILE",
+        "LAGUN_DEV",
+        "LAGUN_DISABLE_KEYRING",
+    ];
+
+    struct EnvGuard {
+        saved: Vec<(String, Option<OsString>)>,
+    }
+
+    impl EnvGuard {
+        fn capture() -> Self {
+            let saved = CONFIG_ENV
+                .iter()
+                .map(|name| ((*name).to_string(), std::env::var_os(name)))
+                .collect();
+            Self { saved }
+        }
+
+        fn clear(&self) {
+            for name in CONFIG_ENV {
+                unsafe { std::env::remove_var(name) };
+            }
+        }
+
+        fn set(&self, name: &str, value: &str) {
+            unsafe { std::env::set_var(name, value) };
+        }
+
+        fn unset(&self, name: &str) {
+            unsafe { std::env::remove_var(name) };
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (name, value) in &self.saved {
+                match value {
+                    Some(value) => unsafe { std::env::set_var(name, value) },
+                    None => unsafe { std::env::remove_var(name) },
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn environment_parsers_clamp_and_fall_back() {
+        let guard = EnvGuard::capture();
+        guard.clear();
+
+        assert_eq!(env_raw("LAGUN_TEST_MISSING"), None);
+        guard.set("LAGUN_TEST_MISSING", "");
+        assert_eq!(env_raw("LAGUN_TEST_MISSING"), None);
+        guard.set("LAGUN_TEST_MISSING", "value");
+        assert_eq!(env_raw("LAGUN_TEST_MISSING").as_deref(), Some("value"));
+        assert_eq!(env_string("LAGUN_TEST_MISSING", "default"), "value");
+        guard.unset("LAGUN_TEST_MISSING");
+        assert_eq!(env_string("LAGUN_TEST_MISSING", "default"), "default");
+
+        assert_eq!(env_positive_int("LAGUN_TEST_INT", 7), 7);
+        guard.set("LAGUN_TEST_INT", "0");
+        assert_eq!(env_positive_int("LAGUN_TEST_INT", 7), 1);
+        guard.set("LAGUN_TEST_INT", " 42 ");
+        assert_eq!(env_positive_int("LAGUN_TEST_INT", 7), 42);
+        guard.set("LAGUN_TEST_INT", "nope");
+        assert_eq!(env_positive_int("LAGUN_TEST_INT", 7), 7);
+
+        assert_eq!(env_nonnegative_f64("LAGUN_TEST_FLOAT", 1.5), 1.5);
+        guard.set("LAGUN_TEST_FLOAT", "0");
+        assert_eq!(env_nonnegative_f64("LAGUN_TEST_FLOAT", 1.5), 0.0);
+        guard.set("LAGUN_TEST_FLOAT", "2.25");
+        assert_eq!(env_nonnegative_f64("LAGUN_TEST_FLOAT", 1.5), 2.25);
+        guard.set("LAGUN_TEST_FLOAT", "-1");
+        assert_eq!(env_nonnegative_f64("LAGUN_TEST_FLOAT", 1.5), 1.5);
+        guard.set("LAGUN_TEST_FLOAT", "NaN");
+        assert_eq!(env_nonnegative_f64("LAGUN_TEST_FLOAT", 1.5), 1.5);
+        guard.set("LAGUN_TEST_FLOAT", "inf");
+        assert_eq!(env_nonnegative_f64("LAGUN_TEST_FLOAT", 1.5), 1.5);
+        guard.set("LAGUN_TEST_FLOAT", "bad");
+        assert_eq!(env_nonnegative_f64("LAGUN_TEST_FLOAT", 1.5), 1.5);
+
+        assert_eq!(env_positive_f64("LAGUN_TEST_POSITIVE", 2.5), 2.5);
+        guard.set("LAGUN_TEST_POSITIVE", "0");
+        assert_eq!(env_positive_f64("LAGUN_TEST_POSITIVE", 2.5), 2.5);
+        guard.set("LAGUN_TEST_POSITIVE", "-2");
+        assert_eq!(env_positive_f64("LAGUN_TEST_POSITIVE", 2.5), 2.5);
+        guard.set("LAGUN_TEST_POSITIVE", "3.5");
+        assert_eq!(env_positive_f64("LAGUN_TEST_POSITIVE", 2.5), 3.5);
+
+        assert!(!env_bool("LAGUN_TEST_BOOL"));
+        guard.set("LAGUN_TEST_BOOL", "0");
+        assert!(env_bool("LAGUN_TEST_BOOL"));
+    }
+
+    #[test]
+    #[serial]
+    fn home_expansion_and_proxy_lists_handle_edges() {
+        let guard = EnvGuard::capture();
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().to_string_lossy().into_owned();
+        guard.clear();
+        guard.set("HOME", &home);
+
+        assert_eq!(home_dir(), PathBuf::from(&home));
+        assert_eq!(shellexpand_home("~"), home);
+        assert_eq!(
+            shellexpand_home("~/nested/file"),
+            format!("{home}/nested/file")
+        );
+        assert_eq!(shellexpand_home("~user/file"), "~user/file");
+        assert_eq!(shellexpand_home("/absolute"), "/absolute");
+
+        guard.unset("HOME");
+        assert_eq!(home_dir(), PathBuf::from("."));
+        assert_eq!(shellexpand_home("~"), ".");
+        assert_eq!(shellexpand_home("~/x"), "./x");
+        guard.set("HOME", &home);
+
+        // Unset and all-empty lists fall back to loopback proxies.
+        for value in [None, Some(""), Some(" , , ")] {
+            match value {
+                Some(value) => guard.set("LAGUN_TRUSTED_PROXIES", value),
+                None => guard.unset("LAGUN_TRUSTED_PROXIES"),
+            }
+            let proxies = parse_trusted_proxies().unwrap();
+            assert_eq!(proxies.len(), 2);
+            assert_eq!(proxies[0].to_string(), "127.0.0.0/8");
+            assert_eq!(proxies[1].to_string(), "::1/128");
+        }
+
+        guard.set("LAGUN_TRUSTED_PROXIES", " 127.0.0.1 , 10.0.0.0/8, ::1 ");
+        let proxies = parse_trusted_proxies().unwrap();
+        assert_eq!(proxies.len(), 3);
+        assert_eq!(proxies[0].to_string(), "127.0.0.1/32");
+        assert_eq!(proxies[1].to_string(), "10.0.0.0/8");
+
+        guard.set("LAGUN_TRUSTED_PROXIES", "not-an-address");
+        let error = parse_trusted_proxies().unwrap_err();
+        assert!(error.to_string().contains("not-an-address"));
+    }
+
+    #[test]
+    #[serial]
+    fn config_reads_ldap_crypto_and_custom_paths() {
+        let guard = EnvGuard::capture();
+        guard.clear();
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let static_dir = directory.path().join("static");
+        std::fs::create_dir_all(&static_dir).unwrap();
+        guard.set("HOME", home.to_str().unwrap());
+
+        let defaults = Config::from_env().unwrap();
+        assert!(defaults.ldap.is_none());
+        assert_eq!(defaults.db_path, home.join(".lagun/lagun.db"));
+        assert_eq!(defaults.sqlite_busy, Duration::from_secs(10));
+        assert_eq!(defaults.sqlite_pool_size, 8);
+        assert_eq!(defaults.audit_warning_interval, Duration::from_secs(60));
+        assert_eq!(defaults.pool_max_size, 10);
+        assert_eq!(defaults.global_connection_limit, 100);
+        assert_eq!(defaults.query_max_runtime, Duration::from_secs(30));
+        assert_eq!(defaults.query_max_result_rows, 1_000_000);
+        assert_eq!(defaults.export_max_concurrency, 3);
+        assert_eq!(defaults.bulk_max_statements, 3000);
+        assert_eq!(defaults.bulk_max_body_bytes, 2 * 1024 * 1024);
+        assert_eq!(defaults.bulk_max_statement_bytes, 64 * 1024);
+        assert_eq!(defaults.bulk_lock_wait_timeout, 5);
+        assert_eq!(defaults.import_max_file_bytes, 1024 * 1024 * 1024);
+        assert_eq!(defaults.import_max_batch_bytes, 512 * 1024);
+        assert_eq!(defaults.import_max_statement_bytes, 64 * 1024 * 1024);
+        assert!(defaults.allowed_db_hosts.is_empty());
+        assert!(!defaults.dev);
+        assert!(defaults.static_dir.is_none());
+        assert_eq!(defaults.key_file_display(), home.join(".lagun/master.key"));
+        assert_eq!(defaults.crypto.keyring_service, "lagun");
+        assert_eq!(defaults.crypto.keyring_account, "master_key");
+        assert!(!defaults.crypto.disable_keyring);
+
+        guard.set("LAGUN_DB", "~/custom.db");
+        guard.set("LAGUN_LDAP_CONFIG", "~/ldapgate.yaml");
+        guard.set("LAGUN_ADMIN_USERS", " Bob, alice ,, bob ,, ");
+        guard.set("LAGUN_AUTH_USER_HEADER", "  X-User  ");
+        guard.set("LAGUN_TRUSTED_PROXIES", "10.0.0.0/8");
+        guard.set("LAGUN_CONNECTIONS_CONFIG", "~/connections.yaml");
+        guard.set("LAGUN_STATIC_DIR", static_dir.to_str().unwrap());
+        guard.set("LAGUN_LOG_FILE", "~/lagun.log");
+        guard.set("LAGUN_DEV", "1");
+        guard.set("LAGUN_DISABLE_KEYRING", "1");
+        guard.set("LAGUN_ALLOWED_DB_HOSTS", " LOCALHOST, db.internal ,,");
+        guard.set("LAGUN_AUDIT_WRITE_WARNING_INTERVAL_SECONDS", "-4");
+        guard.set("LAGUN_SQLITE_BUSY_SECONDS", "2.5");
+        guard.set("LAGUN_SQLITE_POOL_SIZE", "0");
+        guard.set("LAGUN_BULK_MAX_BODY_BYTES", "999999999999");
+        guard.set("LAGUN_IMPORT_MAX_FILE_BYTES", "-5");
+        guard.set("LAGUN_QUERY_MAX_RESULT_ROWS", "oops");
+        guard.set("LAGUN_DB_HEALTHCHECK_SECONDS", "0");
+
+        let config = Config::from_env().unwrap();
+        assert_eq!(config.db_path, home.join("custom.db"));
+        assert_eq!(config.sqlite_busy, Duration::from_secs_f64(2.5));
+        assert_eq!(config.sqlite_pool_size, 1);
+        assert_eq!(config.audit_warning_interval, Duration::ZERO);
+        assert_eq!(config.query_max_result_rows, 1_000_000);
+        assert_eq!(config.db_healthcheck_interval, Duration::ZERO);
+        assert_eq!(config.bulk_max_body_bytes, 512 * 1024 * 1024);
+        assert_eq!(config.import_max_file_bytes, 1);
+        assert_eq!(
+            config.allowed_db_hosts,
+            vec!["localhost".to_string(), "db.internal".to_string()]
+        );
+        assert_eq!(config.static_dir.as_deref(), Some(static_dir.as_path()));
+        assert_eq!(config.log_file, Some(home.join("lagun.log")));
+        assert!(config.dev);
+        assert!(config.crypto.disable_keyring);
+        let ldap = config.ldap.expect("ldap config");
+        assert_eq!(ldap.config_path, home.join("ldapgate.yaml"));
+        assert_eq!(ldap.user_header, "x-user");
+        assert_eq!(
+            ldap.admin_users,
+            vec!["alice".to_string(), "bob".to_string()]
+        );
+        assert_eq!(ldap.trusted_proxies.len(), 1);
+        assert_eq!(ldap.connections_config, Some(home.join("connections.yaml")));
+
+        // A static path that is a file is ignored.
+        let file = directory.path().join("static.txt");
+        std::fs::write(&file, "x").unwrap();
+        guard.set("LAGUN_STATIC_DIR", file.to_str().unwrap());
+        assert!(Config::from_env().unwrap().static_dir.is_none());
+
+        // A whitespace-only identity header is invalid.
+        guard.set("LAGUN_AUTH_USER_HEADER", "   ");
+        let error = Config::from_env().unwrap_err();
+        assert!(error.to_string().contains("LAGUN_AUTH_USER_HEADER"));
+
+        guard.set("LAGUN_AUTH_USER_HEADER", "X-User");
+        guard.set("LAGUN_TRUSTED_PROXIES", "bad");
+        assert!(Config::from_env().is_err());
+
+        guard.unset("LAGUN_TRUSTED_PROXIES");
+        guard.unset("LAGUN_LDAP_CONFIG");
+        guard.set("LAGUN_CONNECTIONS_CONFIG", "connections.yaml");
+        let error = Config::from_env().unwrap_err();
+        assert!(error.to_string().contains("--ldap-config"));
+    }
+}

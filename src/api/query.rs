@@ -19,14 +19,12 @@ const CONNECTION_RESET_ERROR: &str = "Lagun reset the shared connection because 
 
 struct FinishGuard {
     registry: Arc<crate::query_registry::QueryRegistry>,
-    key: Option<String>,
+    key: String,
 }
 
 impl Drop for FinishGuard {
     fn drop(&mut self) {
-        if let Some(key) = self.key.take() {
-            self.registry.finish(&key);
-        }
+        self.registry.finish(&self.key);
     }
 }
 
@@ -98,7 +96,7 @@ pub async fn execute_query(
         .map_err(|_| ApiError::conflict("Query execution ID is already active"))?;
     let _guard = FinishGuard {
         registry: state.queries.clone(),
-        key: Some(key),
+        key,
     };
     let started = Instant::now();
     let pool_wait_started = Instant::now();

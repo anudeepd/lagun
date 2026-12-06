@@ -373,4 +373,133 @@ mod tests {
         let statements = split_sql_script("-- hello\n/* world */", 1000).unwrap();
         assert!(statements.is_empty());
     }
+
+    #[test]
+    fn honours_quoted_escapes_and_doubled_quotes() {
+        let script = "SELECT 'it''s', \"a\"\"b\", `c``d`; SELECT 'a\\'b'; SELECT \"x\\ny\";";
+        let statements = split_sql_script(script, 10_000).unwrap();
+        assert_eq!(statements.len(), 3, "{statements:?}");
+        assert!(statements[0].contains("it''s"));
+        assert!(statements[1].contains("a\\'b"));
+        assert!(statements[2].contains("x\\ny"));
+
+        // A backslash at the very end of the input leaves no escaped byte.
+        let mut reader =
+            SqlStatementReader::new(std::io::Cursor::new(b"SELECT 'a\\".to_vec()), 100);
+        assert!(reader.next_statement().is_err());
+    }
+
+    #[test]
+    fn distinguishes_comment_forms() {
+        assert_eq!(
+            split_sql_script("SELECT 1 # trailing\n; SELECT 2;", 1000)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            split_sql_script("SELECT 1-- x\n; SELECT 2;", 1000)
+                .unwrap()
+                .len(),
+            2
+        );
+        // `--` without a following space/control byte is arithmetic, not a comment.
+        assert_eq!(
+            split_sql_script("SELECT 1--2;", 1000).unwrap(),
+            vec!["SELECT 1--2".to_string()]
+        );
+        assert_eq!(
+            split_sql_script("SELECT 1--\tcomment\n;", 1000).unwrap(),
+            vec!["SELECT 1--\tcomment".to_string()]
+        );
+        assert_eq!(
+            split_sql_script("SELECT /* a ; b */ 1; SELECT /*!50000 2 */;", 1000)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(split_sql_script("SELECT 1 /* unterminated", 1000).is_err());
+        assert!(split_sql_script("SELECT \"unterminated", 1000).is_err());
+        assert!(split_sql_script("SELECT `unterminated", 1000).is_err());
+    }
+
+    #[test]
+    fn delimiter_directives_handle_whitespace_and_errors() {
+        let script = "DELIMITER $$\r\nSELECT 1$$\r\nDELIMITER ;\r\nSELECT 2;";
+        let statements = split_sql_script(script, 1000).unwrap();
+        assert_eq!(statements, vec!["SELECT 1", "SELECT 2"]);
+
+        let script = "delimiter\t//\nSELECT 1//\nDELIMITER ;\nSELECT 2";
+        assert_eq!(split_sql_script(script, 1000).unwrap().len(), 2);
+
+        assert!(split_sql_script("DELIMITER \t\nSELECT 1", 1000).is_err());
+        // Not a directive: no separating whitespace after the keyword.
+        assert_eq!(
+            split_sql_script("DELIMITER;", 1000).unwrap(),
+            vec!["DELIMITER"]
+        );
+        assert_eq!(
+            split_sql_script("DELIMITER\nSELECT 1", 1000).unwrap(),
+            vec!["DELIMITER\nSELECT 1"]
+        );
+        // A leading delimiter line is allowed only at the start of a statement.
+        assert_eq!(
+            split_sql_script("SELECT 1;\nDELIMITER $$\nSELECT 2$$", 1000)
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn comment_and_delimiter_boundaries_are_exercised() {
+        for sql in [
+            "SELECT 1--",
+            "SELECT 1--x",
+            "SELECT 1 / 2",
+            "SELECT 'a\\\nb'",
+            "DELIMITER $$",
+            "DELIMITER $$ SELECT 1",
+            "SELECT 1 /*",
+            "SELECT 1 /",
+        ] {
+            let _ = split_sql_script(sql, 1000);
+        }
+        assert_eq!(
+            split_sql_script("SELECT 'a\\\nb'", 100).unwrap()[0],
+            "SELECT 'a\\\nb'"
+        );
+        assert_eq!(
+            split_sql_script("SELECT 1 / 2", 100).unwrap(),
+            vec!["SELECT 1 / 2"]
+        );
+    }
+
+    #[test]
+    fn enforces_statement_size_and_handles_io_errors() {
+        let error = split_sql_script("SELECT 1234567890", 5).unwrap_err();
+        assert!(error.to_string().contains("5 byte limit"));
+
+        struct FailingReader;
+        impl std::io::Read for FailingReader {
+            fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("boom"))
+            }
+        }
+        let mut reader = SqlStatementReader::new(FailingReader, 100);
+        assert!(reader.next_statement().unwrap().is_none());
+    }
+
+    #[test]
+    fn skips_empty_statements_and_handles_large_input() {
+        assert!(split_sql_script(";;; \n\t ;", 10).unwrap().is_empty());
+        assert_eq!(
+            split_sql_script(";SELECT 1;;SELECT 2;", 10).unwrap(),
+            vec!["SELECT 1", "SELECT 2"]
+        );
+        let large = format!("SELECT '{}';", "x".repeat(70_000));
+        let statements = split_sql_script(&large, 100_000).unwrap();
+        assert_eq!(statements.len(), 1);
+        assert_eq!(statements[0].len(), large.len() - 1);
+    }
 }

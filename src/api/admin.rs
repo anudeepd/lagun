@@ -7,7 +7,6 @@ use axum::Json;
 use axum::extract::{Extension, Path, RawQuery, State};
 use chrono::{Duration, Utc};
 use serde::Deserialize;
-use serde_json::Value;
 
 use crate::auth::{Identity, valid_username};
 use crate::error::ApiError;
@@ -103,7 +102,7 @@ pub async fn users(
     let ldap = state
         .ldap
         .as_ref()
-        .ok_or_else(|| ApiError::forbidden("Administrator access denied"))?;
+        .expect("administrator access implies an LDAP runtime");
     let policy = ldap.policy.clone();
     let snapshot = tokio::task::spawn_blocking(move || policy.snapshot())
         .await
@@ -164,7 +163,7 @@ pub async fn add_user(
     let ldap = state
         .ldap
         .as_ref()
-        .ok_or_else(|| ApiError::forbidden("Administrator access denied"))?;
+        .expect("administrator access implies an LDAP runtime");
     let username = normalize_username(&payload.username)?;
     if payload
         .expected_fingerprint
@@ -204,7 +203,7 @@ pub async fn remove_user(
     let ldap = state
         .ldap
         .as_ref()
-        .ok_or_else(|| ApiError::forbidden("Administrator access denied"))?;
+        .expect("administrator access implies an LDAP runtime");
     let username = normalize_username(&username)?;
     if ldap
         .config
@@ -437,5 +436,64 @@ fn parse_optional_range(
     Ok(Some(parsed))
 }
 
-#[allow(dead_code)]
-fn _value_anchor(_: Value) {}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usernames_are_trimmed_lowercased_and_validated() {
+        assert_eq!(normalize_username("  Alice ").unwrap(), "alice");
+        assert!(normalize_username("").is_err());
+        assert!(normalize_username("   ").is_err());
+        assert!(normalize_username(&"x".repeat(129)).is_err());
+        assert!(normalize_username("bad\0name").is_err());
+    }
+
+    #[test]
+    fn policy_errors_map_to_conflict_or_unavailable() {
+        let conflict = policy_error(crate::auth::PolicyError::Conflict("changed".into()));
+        assert_eq!(conflict.status, axum::http::StatusCode::CONFLICT);
+        assert_eq!(conflict.to_string(), "changed");
+        for error in [
+            crate::auth::PolicyError::Unavailable("unavailable".into()),
+            crate::auth::PolicyError::Invalid("invalid".into()),
+        ] {
+            let api = policy_error(error);
+            assert_eq!(api.status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
+
+    #[test]
+    fn query_parameters_are_parsed_and_trimmed() {
+        assert!(parse_query(None).is_empty());
+        let params = parse_query(Some("limit=10&user=alice&user=bob&empty=&space=+x+"));
+        assert_eq!(params["limit"], vec!["10".to_string()]);
+        assert_eq!(params["user"], vec!["alice".to_string(), "bob".to_string()]);
+        assert_eq!(trimmed_param(&params, "user").as_deref(), Some("alice"));
+        assert_eq!(trimmed_param(&params, "empty"), None);
+        assert_eq!(trimmed_param(&params, "space").as_deref(), Some("x"));
+        assert_eq!(trimmed_param(&params, "missing"), None);
+    }
+
+    #[test]
+    fn ranges_default_and_reject_bad_values() {
+        let params = parse_query(Some(
+            "limit=50&bad=x&low=0&high=1000&optional=5&optional_bad=x",
+        ));
+        assert_eq!(parse_range(&params, "limit", 100, 1, 500).unwrap(), 50);
+        assert_eq!(parse_range(&params, "missing", 100, 1, 500).unwrap(), 100);
+        assert!(parse_range(&params, "bad", 100, 1, 500).is_err());
+        assert!(parse_range(&params, "low", 100, 1, 500).is_err());
+        assert!(parse_range(&params, "high", 100, 1, 500).is_err());
+        assert_eq!(
+            parse_optional_range(&params, "optional", 1, 10).unwrap(),
+            Some(5)
+        );
+        assert_eq!(
+            parse_optional_range(&params, "missing", 1, 10).unwrap(),
+            None
+        );
+        assert!(parse_optional_range(&params, "optional_bad", 1, 10).is_err());
+        assert!(parse_optional_range(&params, "high", 1, 10).is_err());
+    }
+}

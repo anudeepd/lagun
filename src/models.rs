@@ -772,3 +772,143 @@ pub struct PresenceAck {
 pub struct PresenceRemovalResult {
     pub ok: bool,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_and_probe_defaults_match_the_legacy_models() {
+        let session: SessionCreate = serde_json::from_value(serde_json::json!({
+            "name": "test",
+            "username": "dev"
+        }))
+        .unwrap();
+        assert_eq!(session.host, "localhost");
+        assert_eq!(session.port, 3306);
+        assert_eq!(session.password, "");
+        assert!(session.default_db.is_none());
+        assert_eq!(session.query_limit, 100);
+        assert!(!session.ssl_enabled);
+        assert!(session.selected_databases.is_empty());
+
+        let probe: ProbeRequest = serde_json::from_value(serde_json::json!({
+            "username": "dev"
+        }))
+        .unwrap();
+        assert_eq!(probe.host, "localhost");
+        assert_eq!(probe.port, 3306);
+        assert_eq!(probe.password, "");
+        assert!(!probe.ssl_enabled);
+
+        let script: ScriptQueryRequest = serde_json::from_value(serde_json::json!({
+            "execution_id": "id"
+        }))
+        .unwrap();
+        assert_eq!(script.mode, "transaction");
+        assert!(script.sql.is_none());
+        assert!(script.statements.is_none());
+        assert!(script.database.is_none());
+        assert!(script.tab_id.is_none());
+
+        let sequential: SequentialScriptRequest = serde_json::from_value(serde_json::json!({
+            "execution_id": "id",
+            "sql": "SELECT 1"
+        }))
+        .unwrap();
+        assert!(sequential.limit.is_none());
+        assert!(sequential.database.is_none());
+        assert!(sequential.tab_id.is_none());
+    }
+
+    #[test]
+    fn ddl_defaults_are_applied_when_fields_are_missing() {
+        let table: CreateTableRequest = serde_json::from_value(serde_json::json!({
+            "name": "t",
+            "columns": [{"name": "id", "type": "INT"}]
+        }))
+        .unwrap();
+        assert_eq!(table.engine, "InnoDB");
+        assert_eq!(table.charset, "utf8mb4");
+        assert_eq!(table.collation, "utf8mb4_unicode_ci");
+        assert!(table.columns[0].nullable);
+        assert!(!table.columns[0].auto_increment);
+        assert!(!table.columns[0].primary_key);
+        assert!(table.columns[0].default.is_none());
+        assert!(table.columns[0].comment.is_none());
+
+        let index: CreateIndexRequest = serde_json::from_value(serde_json::json!({
+            "name": "idx",
+            "columns": ["id"]
+        }))
+        .unwrap();
+        assert!(!index.unique);
+        assert_eq!(index.index_type, "BTREE");
+
+        let column: AddColumnRequest = serde_json::from_value(serde_json::json!({
+            "name": "c",
+            "type": "INT"
+        }))
+        .unwrap();
+        assert!(column.nullable);
+        assert!(!column.default_is_literal);
+        assert!(column.default.is_none());
+        assert!(column.comment.is_none());
+
+        let modify: ModifyColumnRequest = serde_json::from_value(serde_json::json!({
+            "type": "INT"
+        }))
+        .unwrap();
+        assert!(modify.name.is_none());
+        assert!(modify.nullable.is_none());
+        assert!(!modify.default_is_literal);
+
+        let presence: PresenceTab = serde_json::from_value(serde_json::json!({
+            "id": "t", "type": "query", "label": "Query", "session_id": "s"
+        }))
+        .unwrap();
+        assert!(presence.database.is_none());
+        assert!(presence.row_limit.is_none());
+        let value = serde_json::to_value(&presence).unwrap();
+        assert!(value.get("database").is_none());
+        assert!(value.get("table").is_none());
+    }
+
+    #[test]
+    fn import_defaults_match_the_csv_wire_format() {
+        let config: ImportConfig = serde_json::from_value(serde_json::json!({
+            "database": "db"
+        }))
+        .unwrap();
+        assert_eq!(config.format, "csv");
+        assert_eq!(config.delimiter, ",");
+        assert_eq!(config.quotechar, "\"");
+        assert_eq!(config.escapechar, "\"");
+        assert_eq!(config.lineterminator, "\r\n");
+        assert_eq!(config.encoding, "utf-8");
+        assert!(config.first_row_header);
+        assert_eq!(config.strategy, "insert");
+        assert_eq!(config.batch_size, 500);
+        assert!(!config.preserve_empty_strings);
+        assert!(config.table.is_none());
+    }
+
+    #[test]
+    fn result_models_default_to_empty_values() {
+        let result = QueryResult::default();
+        assert!(result.columns.is_empty());
+        assert!(result.rows.is_empty());
+        assert_eq!(result.row_count, 0);
+        assert!(!result.truncated);
+        assert!(result.error.is_none());
+        let timings = QueryTimings::default();
+        assert_eq!(timings.total_ms, 0.0);
+        assert!(timings.metadata_ms.is_none());
+        let request = QueryRequest::default();
+        assert_eq!(request.sql, "");
+        assert!(request.limit.is_none());
+        let update = SessionUpdate::default();
+        assert!(update.name.is_none());
+        assert!(update.selected_databases.is_none());
+    }
+}

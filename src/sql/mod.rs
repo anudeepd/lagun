@@ -56,3 +56,53 @@ pub fn require_scope(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn scope(databases: &[&str]) -> HashSet<String> {
+        databases.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn errors_display_their_message() {
+        assert_eq!(SqlError("bad".into()).to_string(), "bad");
+        assert!(std::error::Error::source(&SqlError("bad".into())).is_none());
+    }
+
+    #[test]
+    fn require_scope_checks_references_and_current_database() {
+        // No scope means no restrictions.
+        assert!(require_scope("SELECT * FROM other.t", None, None, false).is_ok());
+
+        let allowed = scope(&["dev"]);
+        assert!(require_scope("SELECT * FROM dev.t", Some("dev"), Some(&allowed), false).is_ok());
+        assert!(
+            require_scope(
+                "SELECT * FROM information_schema.tables",
+                Some("dev"),
+                Some(&allowed),
+                false
+            )
+            .is_ok()
+        );
+        assert!(
+            require_scope("SELECT * FROM other.t", Some("dev"), Some(&allowed), false)
+                .unwrap_err()
+                .to_string()
+                .contains("other")
+        );
+
+        // Unqualified statements still check the current database.
+        assert!(require_scope("SELECT 1", Some("other"), Some(&allowed), false).is_err());
+        assert!(require_scope("SELECT 1", Some("other"), Some(&allowed), true).is_ok());
+        assert!(require_scope("SELECT 1", Some(""), Some(&allowed), false).is_ok());
+        assert!(require_scope("SELECT 1", None, Some(&allowed), false).is_ok());
+        assert!(require_scope("SELECT 1", Some("dev"), Some(&allowed), false).is_ok());
+        assert!(
+            require_scope("SELECT * FROM sys.x", Some("other"), Some(&allowed), false).is_err()
+        );
+    }
+}

@@ -1,7 +1,6 @@
 //! Helpers shared by database-backed handlers.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use crate::db::exec::{ExecFailure, run_query, run_statement};
 use crate::db::pool::Lease;
@@ -62,18 +61,6 @@ pub async fn statement(
     }
 }
 
-pub async fn timed_statement(
-    _state: &Arc<AppState>,
-    lease: &mut Lease,
-    sql: &str,
-    timeout: Duration,
-) -> Result<i64, ApiError> {
-    match run_statement(lease, sql, timeout).await {
-        Ok((affected, _)) => Ok(affected),
-        Err(error) => Err(exec_error(error)),
-    }
-}
-
 pub fn exec_error(error: ExecFailure) -> ApiError {
     ApiError::internal(error.to_string())
 }
@@ -119,4 +106,57 @@ pub fn escape_sql_string(value: &str) -> String {
 
 pub fn quote_ident(name: &str) -> Result<String, ApiError> {
     crate::db::util::quote_ident(name).map_err(|error| ApiError::bad_request(error.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn cell_accessors_cover_json_scalars() {
+        assert_eq!(cell_string(Some(&json!("text"))), Some("text".into()));
+        assert_eq!(cell_string(Some(&json!(42))), Some("42".into()));
+        assert_eq!(cell_string(Some(&json!(true))), Some("1".into()));
+        assert_eq!(cell_string(Some(&json!(false))), Some("0".into()));
+        assert_eq!(cell_string(Some(&json!(null))), None);
+        assert_eq!(cell_string(Some(&json!([1]))), None);
+        assert_eq!(cell_string(None), None);
+        assert_eq!(cell_string_required(None), "");
+        assert_eq!(cell_string_required(Some(&json!("x"))), "x");
+
+        assert_eq!(cell_i64(Some(&json!(42))), Some(42));
+        assert_eq!(cell_i64(Some(&json!("42"))), Some(42));
+        assert_eq!(cell_i64(Some(&json!("4.2"))), None);
+        assert_eq!(cell_i64(Some(&json!(true))), None);
+        assert_eq!(cell_i64(None), None);
+    }
+
+    #[test]
+    fn sql_escaping_covers_special_characters() {
+        assert_eq!(escape_sql_string("plain"), "'plain'");
+        assert_eq!(escape_sql_string("O'Brien"), "'O''Brien'");
+        assert_eq!(escape_sql_string("a\\b"), "'a\\\\b'");
+        assert_eq!(escape_sql_string("a\0b"), "'a\\0b'");
+        assert_eq!(escape_sql_string("a\u{1a}b"), "'a\\Zb'");
+        assert_eq!(escape_sql_string("a\nb"), "'a\\nb'");
+        assert_eq!(escape_sql_string("a\rb"), "'a\\rb'");
+    }
+
+    #[test]
+    fn identifiers_and_exec_errors_map_to_api_errors() {
+        assert_eq!(quote_ident("items").unwrap(), "`items`");
+        assert_eq!(quote_ident("a`b").unwrap(), "`a``b`");
+        assert_eq!(
+            quote_ident("").unwrap_err().status,
+            axum::http::StatusCode::BAD_REQUEST
+        );
+        let error = exec_error(ExecFailure::Timeout);
+        assert_eq!(error.status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(error.to_string(), "Query timed out");
+        let error = exec_error(ExecFailure::Cancelled);
+        assert_eq!(error.to_string(), "Query cancelled");
+        let error = exec_error(ExecFailure::Mysql("boom".into()));
+        assert_eq!(error.to_string(), "boom");
+    }
 }

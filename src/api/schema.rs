@@ -306,6 +306,36 @@ fn parse_databases(raw: Option<&str>) -> Result<Vec<String>, ApiError> {
 }
 
 fn sql_string(value: &str) -> String {
-    crate::db::util::escape_json_value(&Value::String(value.to_string()))
-        .unwrap_or_else(|_| "''".to_string())
+    crate::db::util::escape_json_string(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_databases_requires_and_deduplicates_values() {
+        assert!(parse_databases(None).is_err());
+        assert!(parse_databases(Some("")).is_err());
+        assert!(parse_databases(Some("other=1")).is_err());
+        assert!(parse_databases(Some("databases=&databases=")).is_err());
+
+        let parsed = parse_databases(Some("databases=a&databases=b&databases=a")).unwrap();
+        assert_eq!(parsed, vec!["a", "b"]);
+        let parsed = parse_databases(Some("databases=a%20b")).unwrap();
+        assert_eq!(parsed, vec!["a b"]);
+
+        let too_many = (0..=MAX_BATCH_SCHEMAS)
+            .map(|index| format!("databases=db{index}"))
+            .collect::<Vec<_>>()
+            .join("&");
+        let error = parse_databases(Some(&too_many)).unwrap_err();
+        assert_eq!(error.status, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[test]
+    fn sql_string_quotes_values() {
+        assert_eq!(sql_string("plain"), "'plain'");
+        assert_eq!(sql_string("O'Brien"), "'O''Brien'");
+    }
 }

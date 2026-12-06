@@ -120,3 +120,103 @@ pub fn epoch_seconds() -> i64 {
         .map(|duration| duration.as_secs() as i64)
         .unwrap_or(0)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn update(client: &str, active: Option<&str>, tabs: &[(&str, &str)]) -> PresenceUpdate {
+        PresenceUpdate {
+            client_id: client.into(),
+            active_tab_id: active.map(str::to_string),
+            tabs: tabs
+                .iter()
+                .map(|(id, kind)| PresenceTab {
+                    id: (*id).into(),
+                    kind: (*kind).into(),
+                    label: format!("Tab {id}"),
+                    session_id: "s1".into(),
+                    database: Some("db".into()),
+                    table: None,
+                    view: None,
+                    global_search: None,
+                    where_filter: None,
+                    row_limit: Some(10),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn updates_are_listed_grouped_and_removed() {
+        let registry = PresenceRegistry::new();
+        let seen = registry.update("alice", update("c1", Some("t1"), &[("t1", "query")]));
+        assert!(seen.contains('T'));
+        registry.update("alice", update("c2", None, &[("t2", "table")]));
+        registry.update(
+            "bob",
+            update("c3", Some("t3"), &[("t3", "query"), ("t4", "table")]),
+        );
+
+        let entries = registry.list();
+        assert_eq!(entries.len(), 3);
+        let alice = entries
+            .iter()
+            .find(|entry| entry.client_id == "c1")
+            .unwrap();
+        assert_eq!(alice.username, "alice");
+        assert_eq!(alice.active_tab_id.as_deref(), Some("t1"));
+        assert_eq!(alice.tabs[0]["database"], "db");
+        assert_eq!(alice.tabs[0]["row_limit"], 10);
+        assert!(alice.age_seconds >= 0.0);
+
+        assert_eq!(registry.live_users(), 2);
+        assert_eq!(registry.clients_for("alice"), (2, 2));
+        assert_eq!(registry.clients_for("carol"), (0, 0));
+        registry.remove("alice", "c1");
+        assert_eq!(registry.clients_for("alice"), (1, 1));
+        assert_eq!(registry.list().len(), 2);
+        registry.remove("missing", "missing");
+    }
+
+    #[test]
+    fn expired_records_are_ignored_and_reaped() {
+        let registry = PresenceRegistry::new();
+        registry.update("alice", update("live", None, &[("t", "query")]));
+        let stale = Record {
+            username: "alice".into(),
+            client_id: "stale".into(),
+            active_tab_id: None,
+            tabs: vec![],
+            seen: Instant::now() - PRESENCE_TTL - Duration::from_secs(1),
+            seen_at: "old".into(),
+        };
+        registry
+            .records
+            .insert(("alice".into(), "stale".into()), stale);
+        assert_eq!(registry.list().len(), 1);
+        assert_eq!(registry.clients_for("alice"), (1, 1));
+        assert_eq!(registry.clients_for("bob"), (0, 0));
+        assert_eq!(registry.live_users(), 1);
+
+        registry.update("bob", update("other", None, &[]));
+        registry.records.insert(
+            ("bob".into(), "stale2".into()),
+            Record {
+                username: "bob".into(),
+                client_id: "stale2".into(),
+                active_tab_id: None,
+                tabs: vec![],
+                seen: Instant::now() - PRESENCE_TTL - Duration::from_secs(1),
+                seen_at: "old".into(),
+            },
+        );
+        registry.reap();
+        assert_eq!(registry.list().len(), 2);
+        assert_eq!(
+            PresenceRegistry::stale_after_seconds(),
+            PRESENCE_TTL.as_secs() as i64
+        );
+        assert!(epoch_seconds() > 1_600_000_000);
+    }
+}

@@ -25,12 +25,11 @@ use super::validation_error;
 const ANALYZE_THROTTLE: Duration = Duration::from_secs(600);
 const ANALYZE_SIZE_LIMIT: i64 = 1 << 30;
 
-pub fn invalidate_analyze_cache(state: &AppState, session_id: Option<&str>) {
-    let mut cache = state.analyze_cache.lock();
-    match session_id {
-        Some(session_id) => cache.retain(|(session, _, _), _| session != session_id),
-        None => cache.clear(),
-    }
+pub fn invalidate_analyze_cache(state: &AppState, session_id: &str) {
+    state
+        .analyze_cache
+        .lock()
+        .retain(|(session, _, _), _| session != session_id);
 }
 
 pub async fn create_table(
@@ -444,8 +443,7 @@ fn map_value_error(result: Result<String, ValueError>) -> Result<String, ApiErro
 }
 
 fn sql_string(value: &str) -> String {
-    crate::db::util::escape_json_value(&serde_json::Value::String(value.to_string()))
-        .unwrap_or_else(|_| "''".to_string())
+    crate::db::util::escape_json_string(value)
 }
 
 fn parse_force(raw: Option<&str>) -> bool {
@@ -457,8 +455,27 @@ fn parse_force(raw: Option<&str>) -> bool {
     .unwrap_or(false)
 }
 
-// Keep the validation error helper reachable for future request-model checks.
-#[allow(dead_code)]
-fn _validation() -> ApiError {
-    validation_error("field", "invalid")
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_force_accepts_common_truthy_values() {
+        assert!(!parse_force(None));
+        assert!(!parse_force(Some("")));
+        assert!(!parse_force(Some("force=0")));
+        assert!(!parse_force(Some("other=true")));
+        for value in ["1", "true", "TRUE", "yes", "on", "On"] {
+            assert!(parse_force(Some(&format!("force={value}"))), "{value}");
+        }
+    }
+
+    #[test]
+    fn value_errors_map_to_bad_requests_and_sql_is_quoted() {
+        let error = map_value_error(Err(ValueError::new("bad type"))).unwrap_err();
+        assert_eq!(error.status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(error.to_string(), "bad type");
+        assert_eq!(map_value_error(Ok("INT".into())).unwrap(), "INT");
+        assert_eq!(sql_string("O'Brien"), "'O''Brien'");
+    }
 }

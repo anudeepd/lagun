@@ -90,6 +90,9 @@ enum AuditCommand {
 }
 
 fn main() {
+    // Several dependency trees enable different rustls providers. Select one
+    // explicitly so TLS probes and SSL database connections cannot panic.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let cli = Cli::parse();
     let command = cli.command.unwrap_or_else(|| {
         eprintln!("lagun: a command is required (try `lagun serve`)");

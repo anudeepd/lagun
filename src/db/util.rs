@@ -143,25 +143,25 @@ pub fn escape_json_value(value: &Value) -> Result<String, ValueError> {
     match value {
         Value::Null => Ok("NULL".to_string()),
         Value::Bool(flag) => Ok(if *flag { "1" } else { "0" }.to_string()),
-        Value::Number(number) => {
-            if let Some(integer) = number.as_i64() {
-                Ok(integer.to_string())
-            } else if let Some(integer) = number.as_u64() {
-                Ok(integer.to_string())
-            } else if let Some(float) = number.as_f64() {
-                if !float.is_finite() {
-                    return Err(ValueError::new(format!(
-                        "MySQL cannot represent non-finite float {float:?}"
-                    )));
-                }
-                Ok(number.to_string())
-            } else {
-                Err(ValueError::new("unsupported number"))
-            }
-        }
+        // serde_json numbers are always finite integers or floats.
+        Value::Number(number) => Ok(number.to_string()),
         Value::String(text) => escape_string(text),
         other => escape_string(&serde_json::to_string(other).unwrap_or_default()),
     }
+}
+
+/// Escape a string for a JSON/MySQL text literal. String values cannot fail to
+/// escape, unlike arbitrary JSON numbers.
+pub fn escape_json_string(value: &str) -> String {
+    if value.contains('\\') || value.contains('\0') || value.contains('\u{1a}') {
+        let hex: String = value
+            .as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        return format!("CONVERT(0x{hex} USING utf8mb4)");
+    }
+    format!("'{}'", value.replace('\'', "''"))
 }
 
 fn escape_string(value: &str) -> Result<String, ValueError> {
@@ -184,6 +184,8 @@ mod tests {
     fn quotes_backticks() {
         assert_eq!(quote_ident("a`b").unwrap(), "`a``b`");
         assert!(quote_ident("").is_err());
+        assert!(quote_ident("bad\0name").is_err());
+        assert!(quote_ident("plain name").unwrap().starts_with('`'));
     }
 
     #[test]
@@ -196,6 +198,11 @@ mod tests {
         assert_eq!(
             escape_json_value(&Value::String("C:\\x".into())).unwrap(),
             "CONVERT(0x433a5c78 USING utf8mb4)"
+        );
+        assert_eq!(escape_json_string("O'Brien"), "'O''Brien'");
+        assert_eq!(
+            escape_json_string("a\0b"),
+            "CONVERT(0x610062 USING utf8mb4)"
         );
     }
 
@@ -221,6 +228,8 @@ mod tests {
         assert!(validate_collation("bad-collation").is_err());
         assert!(validate_col_type("SELECT * FROM t").is_err());
         assert!(validate_col_type("INT--x").is_err());
+        assert!(validate_col_type("INT UNION SELECT").is_err());
+        assert!(validate_col_type("DECIMAL(10,2)").is_ok());
     }
 
     #[test]
@@ -263,6 +272,20 @@ mod tests {
             format_default_clause(Some("plain"), false).expect("plain"),
             " DEFAULT 'plain'"
         );
+        assert_eq!(
+            format_default_clause(Some(" CURRENT_DATE "), false).expect("date"),
+            " DEFAULT (CURRENT_DATE)"
+        );
+        assert_eq!(
+            format_default_clause(Some("localtime"), false).expect("localtime"),
+            " DEFAULT (localtime)"
+        );
+        assert!(format_default_clause(Some("a;b"), false).is_err());
+        assert_eq!(
+            format_default_clause(Some("O'Brien"), true).expect("literal quote"),
+            " DEFAULT 'O''Brien'"
+        );
+        assert!(format_default_clause(Some("a;b"), true).is_err());
     }
 
     #[test]

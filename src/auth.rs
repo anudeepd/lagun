@@ -479,17 +479,24 @@ mod policy_tests {
         assert!(mutate_allowed(&mut missing, "alice", true).is_err());
         assert!(allowed_list(&missing).is_err());
         let mut wrong = policy(&[]);
-        if let Some(ldap) = wrong
+        wrong
             .get_mut("ldap")
             .and_then(|value| value.as_mapping_mut())
-        {
-            ldap.insert(
+            .expect("ldap mapping")
+            .insert(
                 serde_yaml::Value::String("allowed_users".into()),
                 serde_yaml::Value::String("alice".into()),
             );
-        }
         assert!(mutate_allowed(&mut wrong, "alice", true).is_err());
         assert!(allowed_list(&wrong).is_err());
+        let mut missing_key = policy(&[]);
+        missing_key
+            .get_mut("ldap")
+            .and_then(|value| value.as_mapping_mut())
+            .expect("ldap mapping")
+            .remove(serde_yaml::Value::String("allowed_users".into()));
+        assert!(mutate_allowed(&mut missing_key, "alice", true).is_err());
+        assert!(allowed_list(&missing_key).is_err());
     }
 
     #[test]
@@ -499,5 +506,309 @@ mod policy_tests {
         assert!(!valid_username(&"x".repeat(129)));
         assert!(!valid_username("bad\0name"));
         assert!(valid_username(&"x".repeat(128)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::IpAddr;
+
+    use axum::http::{HeaderMap, HeaderValue};
+    use serial_test::serial;
+
+    use super::*;
+
+    fn ldap_config(path: PathBuf) -> LdapConfig {
+        LdapConfig {
+            config_path: path,
+            trusted_proxies: vec!["127.0.0.0/8".parse().unwrap()],
+            user_header: "x-forwarded-user".into(),
+            admin_users: vec!["admin".into()],
+            connections_config: None,
+        }
+    }
+
+    fn write_config(path: &Path, contents: &str) {
+        std::fs::write(path, contents).unwrap();
+    }
+
+    #[test]
+    fn identities_enforce_required_username_and_admin() {
+        let local = Identity::local();
+        assert!(local.require_username().is_err());
+        assert!(local.require_admin(true).is_err());
+        assert!(local.require_admin(false).is_err());
+        let user = Identity {
+            username: Some("alice".into()),
+            admin: false,
+        };
+        assert_eq!(user.require_username().unwrap(), "alice");
+        assert!(user.require_admin(true).is_err());
+        assert!(user.require_admin(false).is_err());
+        let admin = Identity {
+            username: Some("admin".into()),
+            admin: true,
+        };
+        assert_eq!(admin.require_admin(true).unwrap(), "admin");
+        assert!(admin.require_admin(false).is_err());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn runtime_loads_policy_idle_timeout_and_authenticates() {
+        let guard = EnvGuard::capture();
+        guard.clear();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("ldapgate.yaml");
+        write_config(
+            &path,
+            "ldap:\n  allowed_users:\n    - alice\n    - bob\nproxy:\n  idle_timeout: 90\n",
+        );
+        let runtime = LdapRuntime::load(ldap_config(path.clone())).unwrap();
+        assert_eq!(runtime.idle_timeout, 90);
+        assert_eq!(runtime.allowed_users(), vec!["alice", "bob"]);
+        assert_eq!(runtime.fingerprint().len(), 64);
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-user", HeaderValue::from_static("admin"));
+        let identity = runtime
+            .authenticate(&headers, "127.0.0.1".parse::<IpAddr>().unwrap())
+            .unwrap();
+        assert_eq!(identity.username.as_deref(), Some("admin"));
+        assert!(identity.admin);
+
+        headers.insert("x-forwarded-user", HeaderValue::from_static("ADMIN"));
+        assert!(
+            runtime
+                .authenticate(&headers, "127.0.0.1".parse::<IpAddr>().unwrap())
+                .unwrap()
+                .admin
+        );
+
+        // Untrusted peer, including an IPv6 loopback outside the configured list.
+        for peer in ["192.0.2.1", "::1"] {
+            let error = runtime
+                .authenticate(&headers, peer.parse::<IpAddr>().unwrap())
+                .unwrap_err();
+            assert_eq!(error.status, axum::http::StatusCode::FORBIDDEN);
+        }
+        // Missing, empty, and oversized headers are rejected.
+        for value in [None, Some(""), Some("   "), Some(&"x".repeat(257))] {
+            let mut headers = HeaderMap::new();
+            if let Some(value) = value {
+                headers.insert("x-forwarded-user", HeaderValue::from_str(value).unwrap());
+            }
+            let error = runtime
+                .authenticate(&headers, "127.0.0.1".parse::<IpAddr>().unwrap())
+                .unwrap_err();
+            assert_eq!(
+                error.status,
+                axum::http::StatusCode::UNAUTHORIZED,
+                "{value:?}"
+            );
+        }
+
+        runtime.apply_mutation(vec!["carol".into()], "fp".into());
+        assert_eq!(runtime.allowed_users(), vec!["carol"]);
+        assert_eq!(runtime.fingerprint(), "fp");
+
+        // Environment override wins when it is a non-negative integer.
+        guard.set("LAGUN_LDAP_IDLE_TIMEOUT", "12");
+        let runtime = LdapRuntime::load(ldap_config(path.clone())).unwrap();
+        assert_eq!(runtime.idle_timeout, 12);
+        guard.set("LAGUN_LDAP_IDLE_TIMEOUT", "-1");
+        let runtime = LdapRuntime::load(ldap_config(path.clone())).unwrap();
+        assert_eq!(runtime.idle_timeout, 90);
+        guard.set("LAGUN_LDAP_IDLE_TIMEOUT", "bad");
+        let runtime = LdapRuntime::load(ldap_config(path.clone())).unwrap();
+        assert_eq!(runtime.idle_timeout, 90);
+
+        // No proxy section and no allowed_users list.
+        write_config(&path, "ldap:\n  other: true\n");
+        let runtime = LdapRuntime::load(ldap_config(path.clone())).unwrap();
+        assert_eq!(runtime.idle_timeout, 0);
+        assert!(runtime.allowed_users().is_empty());
+
+        write_config(&path, "ldap:\n  allowed_users:\n    - 1\n    - alice\n");
+        let runtime = LdapRuntime::load(ldap_config(path.clone())).unwrap();
+        assert_eq!(runtime.allowed_users(), vec!["alice"]);
+
+        write_config(&path, "proxy:\n  idle_timeout: 5\n");
+        assert!(LdapRuntime::load(ldap_config(path.clone())).is_err());
+        write_config(&path, "ldap: [");
+        assert!(LdapRuntime::load(ldap_config(path.clone())).is_err());
+        std::fs::remove_file(&path).unwrap();
+        assert!(LdapRuntime::load(ldap_config(path.clone())).is_err());
+    }
+
+    #[test]
+    fn policy_errors_render_their_message() {
+        let errors = [
+            PolicyError::Unavailable("unavailable".into()),
+            PolicyError::Conflict("conflict".into()),
+            PolicyError::Invalid("invalid".into()),
+        ];
+        for error in errors {
+            assert_eq!(error.to_string(), error.message());
+        }
+        assert_eq!(
+            LdapPolicyStore::new(None).path().unwrap_err().to_string(),
+            "LDAP configuration path is not configured"
+        );
+    }
+
+    #[tokio::test]
+    async fn policy_snapshot_and_mutation_round_trip() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("ldapgate.yaml");
+        write_config(
+            &path,
+            "ldap:\n  allowed_users:\n    - alice\n    - ' bob '\n    - ''\n",
+        );
+        let store = LdapPolicyStore::new(Some(path.clone()));
+        let snapshot = store.snapshot().unwrap();
+        assert_eq!(snapshot.allowed_users, vec!["alice", "bob"]);
+        assert_eq!(snapshot.fingerprint.len(), 64);
+
+        let mutation = store
+            .mutate("carol", true, Some(&snapshot.fingerprint))
+            .unwrap();
+        assert_eq!(mutation.allowed_users, vec!["alice", "bob", "carol"]);
+        assert_ne!(mutation.fingerprint, snapshot.fingerprint);
+        assert!(mutation.backup_id.contains("ldapgate.yaml.bak-"));
+        assert!(path.with_file_name(&mutation.backup_id).exists());
+        assert!(directory.path().join(".ldapgate.yaml.lock").exists());
+
+        let updated = store.snapshot().unwrap();
+        assert_eq!(updated.allowed_users, vec!["alice", "bob", "carol"]);
+        assert_eq!(updated.fingerprint, mutation.fingerprint);
+
+        // Adding the same user is idempotent; removing is case-insensitive.
+        let again = store.mutate("Carol", true, None).unwrap();
+        assert_eq!(again.allowed_users, vec!["alice", "bob", "carol"]);
+        let removed = store.mutate("ALICE", false, None).unwrap();
+        assert_eq!(removed.allowed_users, vec!["bob", "carol"]);
+        let removed = store.mutate("missing", false, None).unwrap();
+        assert_eq!(removed.allowed_users, vec!["bob", "carol"]);
+
+        // Stale fingerprints conflict without changing the file.
+        let stale = store
+            .mutate(
+                "dave",
+                true,
+                Some("0000000000000000000000000000000000000000000000000000000000000000"),
+            )
+            .unwrap_err();
+        assert!(matches!(stale, PolicyError::Conflict(_)));
+        assert!(
+            !store
+                .snapshot()
+                .unwrap()
+                .allowed_users
+                .contains(&"dave".into())
+        );
+
+        // Invalid YAML and invalid shapes are reported.
+        write_config(&path, "ldap: [");
+        assert!(store.snapshot().is_err());
+        assert!(store.mutate("carol", true, None).is_err());
+        write_config(&path, "ldap:\n  allowed_users: alice\n");
+        assert!(store.snapshot().is_err());
+        assert!(store.mutate("carol", true, None).is_err());
+        write_config(&path, "other:\n  value: true\n");
+        assert!(store.snapshot().is_err());
+        assert!(store.mutate("carol", true, None).is_err());
+
+        // Missing file and missing parent directory produce unavailable errors.
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(
+            store.snapshot().unwrap_err(),
+            PolicyError::Unavailable(_)
+        ));
+        assert!(matches!(
+            store.mutate("carol", true, None).unwrap_err(),
+            PolicyError::Unavailable(_)
+        ));
+        let missing_parent =
+            LdapPolicyStore::new(Some(directory.path().join("missing").join("ldapgate.yaml")));
+        assert!(matches!(
+            missing_parent.mutate("carol", true, None).unwrap_err(),
+            PolicyError::Unavailable(_)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unwritable_policy_directories_report_unavailable() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("ldapgate.yaml");
+        write_config(&path, "ldap:\n  allowed_users:\n    - alice\n");
+        std::fs::write(directory.path().join(".ldapgate.yaml.lock"), "").unwrap();
+        // The copy step cannot create the backup in a read-only directory.
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let store = LdapPolicyStore::new(Some(path.clone()));
+        let result = store.mutate("bob", true, None);
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(result, Err(PolicyError::Unavailable(_))));
+
+        // A directory occupying the temporary-file name fails the write step.
+        let temp = path.with_file_name(format!(".ldapgate.yaml.{}", std::process::id()));
+        std::fs::create_dir(&temp).unwrap();
+        let result = store.mutate("bob", true, None);
+        assert!(matches!(result, Err(PolicyError::Unavailable(_))));
+        std::fs::remove_dir(&temp).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_policy_files_are_rejected() {
+        let directory = tempfile::tempdir().unwrap();
+        let real = directory.path().join("real.yaml");
+        write_config(&real, "ldap:\n  allowed_users: []\n");
+        let link = directory.path().join("link.yaml");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let store = LdapPolicyStore::new(Some(link));
+        assert!(matches!(
+            store.snapshot().unwrap_err(),
+            PolicyError::Unavailable(_)
+        ));
+        assert!(matches!(
+            store.mutate("alice", true, None).unwrap_err(),
+            PolicyError::Unavailable(_)
+        ));
+    }
+
+    struct EnvGuard {
+        saved: Vec<(String, Option<std::ffi::OsString>)>,
+    }
+
+    impl EnvGuard {
+        fn capture() -> Self {
+            let saved = ["LAGUN_LDAP_IDLE_TIMEOUT"]
+                .iter()
+                .map(|name| ((*name).to_string(), std::env::var_os(name)))
+                .collect();
+            Self { saved }
+        }
+
+        fn clear(&self) {
+            unsafe { std::env::remove_var("LAGUN_LDAP_IDLE_TIMEOUT") };
+        }
+
+        fn set(&self, name: &str, value: &str) {
+            unsafe { std::env::set_var(name, value) };
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (name, value) in &self.saved {
+                match value {
+                    Some(value) => unsafe { std::env::set_var(name, value) },
+                    None => unsafe { std::env::remove_var(name) },
+                }
+            }
+        }
     }
 }

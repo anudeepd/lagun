@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderName, Method, StatusCode, header};
 use axum::middleware as axum_middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -26,7 +26,7 @@ use rust_embed::RustEmbed;
 use serde_json::json;
 use tower_http::compression::CompressionLayer;
 use tower_http::compression::predicate::SizeAbove;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::CorsLayer;
 
 use crate::error::{ApiError, Detail};
 use crate::middleware;
@@ -217,8 +217,23 @@ pub fn router(state: Arc<AppState>) -> Router {
                     "http://127.0.0.1:5173".parse().expect("valid origin"),
                 ])
                 .allow_credentials(true)
-                .allow_methods(Any)
-                .allow_headers(Any),
+                .allow_methods([
+                    Method::GET,
+                    Method::HEAD,
+                    Method::OPTIONS,
+                    Method::POST,
+                    Method::PUT,
+                    Method::PATCH,
+                    Method::DELETE,
+                ])
+                .allow_headers([
+                    header::ACCEPT,
+                    header::AUTHORIZATION,
+                    header::CONTENT_TYPE,
+                    header::ORIGIN,
+                    HeaderName::from_static("x-requested-with"),
+                    HeaderName::from_static("x-forwarded-user"),
+                ]),
         );
     }
     router
@@ -317,7 +332,7 @@ async fn static_handler(State(state): State<Arc<AppState>>, uri: axum::http::Uri
     }
 }
 
-fn serve_asset(state: &AppState, path: &str, mime: &str, hashed: bool) -> Option<Response> {
+fn serve_asset(state: &AppState, path: &str, mime: &'static str, hashed: bool) -> Option<Response> {
     let body = if let Some(directory) = &state.config.static_dir {
         let root = std::fs::canonicalize(directory).ok()?;
         let candidate = std::fs::canonicalize(root.join(path)).ok()?;
@@ -329,9 +344,9 @@ fn serve_asset(state: &AppState, path: &str, mime: &str, hashed: bool) -> Option
         Assets::get(path)?.data.into_owned()
     };
     let mut response = Body::from(body).into_response();
-    if let Ok(value) = header::HeaderValue::from_str(mime) {
-        response.headers_mut().insert(header::CONTENT_TYPE, value);
-    }
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, header::HeaderValue::from_static(mime));
     if hashed {
         response.headers_mut().insert(
             header::CACHE_CONTROL,
@@ -359,5 +374,73 @@ fn mime_for(path: &str) -> &'static str {
         "map" => "application/json",
         "txt" => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+
+    #[test]
+    fn mime_types_cover_static_assets() {
+        for (path, mime) in [
+            ("index.html", "text/html; charset=utf-8"),
+            ("app.js", "text/javascript; charset=utf-8"),
+            ("app.mjs", "text/javascript; charset=utf-8"),
+            ("app.css", "text/css; charset=utf-8"),
+            ("data.json", "application/json"),
+            ("icon.svg", "image/svg+xml"),
+            ("image.png", "image/png"),
+            ("image.jpg", "image/jpeg"),
+            ("image.jpeg", "image/jpeg"),
+            ("image.gif", "image/gif"),
+            ("image.webp", "image/webp"),
+            ("favicon.ico", "image/x-icon"),
+            ("font.woff", "font/woff"),
+            ("font.woff2", "font/woff2"),
+            ("font.ttf", "font/ttf"),
+            ("bundle.map", "application/json"),
+            ("license.txt", "text/plain; charset=utf-8"),
+            ("blob.bin", "application/octet-stream"),
+            ("no-extension", "application/octet-stream"),
+        ] {
+            assert_eq!(mime_for(path), mime, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn validation_errors_have_structured_details() {
+        let error = validation_error("name", "too short");
+        assert_eq!(error.status, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+        let response = error.into_response();
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body["detail"][0]["loc"],
+            serde_json::json!(["body", "name"])
+        );
+        assert_eq!(body["detail"][0]["msg"], "too short");
+        assert!(body["detail"][0].get("ctx").is_none());
+
+        let error = validation_issue(
+            "port",
+            "greater_than_equal",
+            "bad",
+            json!(0),
+            Some(json!({"ge": 1})),
+        );
+        let response = error.into_response();
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["detail"][0]["input"], 0);
+        assert_eq!(body["detail"][0]["ctx"]["ge"], 1);
+
+        let detail = json_detail("text");
+        let text = match detail {
+            Detail::Text(text) => text,
+            Detail::Json(_) => panic!("expected text detail"),
+        };
+        assert_eq!(text, "text");
     }
 }

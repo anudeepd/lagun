@@ -883,10 +883,8 @@ mod tests {
             Some((Some("app_db".into()), "t1".into()))
         );
         let schemas = referenced_schemas("SELECT * FROM a.t, b.u");
-        assert!(
-            schemas.contains("a") && schemas.contains("b"),
-            "{schemas:?}"
-        );
+        assert!(schemas.contains("a"), "{schemas:?}");
+        assert!(schemas.contains("b"), "{schemas:?}");
         let schemas = referenced_schemas("SELECT * FROM (other_db.t)");
         assert!(schemas.contains("other_db"), "{schemas:?}");
         let schemas = referenced_schemas("SELECT other_db.f(1)");
@@ -1033,5 +1031,297 @@ mod tests {
         assert!(!is_result_producing(""));
         assert_eq!(statement_kind("/* c */"), None);
         assert!(top_level_keywords("SELECT 1 FROM t").contains(&"SELECT".to_string()));
+    }
+
+    #[test]
+    fn tokenizer_covers_quotes_comments_and_identifiers() {
+        // `--` at end of input and after control bytes starts a comment.
+        assert_eq!(tokenize("SELECT 1--").len(), 2);
+        assert_eq!(tokenize("SELECT 1--\nFROM t").len(), 4);
+        assert_eq!(tokenize("SELECT 1 --\tcomment\nFROM t").len(), 4);
+        // `#` comments run to the newline.
+        assert_eq!(tokenize("SELECT 1 # c\n+ 2").len(), 4);
+        // Backslash escapes and doubled quotes inside strings.
+        let tokens = tokenize(r#"SELECT 'a\'b', "c""d""#);
+        assert_eq!(
+            tokens
+                .iter()
+                .filter(|t| t.kind == TokenKind::String)
+                .count(),
+            2
+        );
+        // Backtick identifiers can contain doubled backticks and non-ASCII.
+        let tokens = tokenize("SELECT `a``b`, `héllo`, `x");
+        assert_eq!(tokens[1].text, "a`b");
+        assert_eq!(tokens[3].text, "héllo");
+        assert_eq!(tokens[5].text, "x");
+        // Unterminated block comment consumes the rest.
+        assert_eq!(tokenize("SELECT /* no end").len(), 1);
+        // Non-ASCII bare words, numbers with exponents and symbols.
+        let tokens = tokenize("café 1.5e-2 (a) , ;");
+        assert!(tokens.iter().any(|t| t.text == "café"));
+        assert!(tokens.iter().any(|t| t.kind == TokenKind::Word));
+        assert!(tokens.iter().any(|t| t.text == "1.5e-2"));
+        assert!(tokens.iter().any(|t| t.kind == TokenKind::Number));
+        assert_eq!(tokens.last().unwrap().kind, TokenKind::Symbol(';'));
+        // A closing paren below depth zero saturates instead of underflowing.
+        assert_eq!(tokenize(")")[0].depth, 0);
+    }
+
+    #[test]
+    fn unwrapping_comments_preserves_offsets_and_quoted_text() {
+        let sql = "SELECT '# not', \"-- no\", `-- no`, -- dash\n/* block */ 1";
+        let unwrapped = unwrap_executable_comments(sql);
+        assert_eq!(unwrapped.len(), sql.len());
+        assert!(unwrapped.contains("'# not'"));
+        assert!(unwrapped.contains("\"-- no\""));
+        assert!(unwrapped.contains("`-- no`"));
+        assert!(unwrapped.contains("\n"));
+        assert!(!unwrapped.contains("dash"));
+        assert!(!unwrapped.contains("block"));
+        assert!(unwrapped.trim_end().ends_with("1"));
+
+        // `#` and bare `--` comments are blanked too.
+        let hash = unwrap_executable_comments("SELECT 1 # x\ny");
+        assert!(hash.starts_with("SELECT 1 "));
+        assert!(hash.ends_with("\ny"));
+        assert!(!hash.contains('x'));
+        assert_eq!(unwrap_executable_comments("SELECT 1 --").trim(), "SELECT 1");
+        // Executable comments keep the body and blank both markers.
+        assert_eq!(
+            unwrap_executable_comments("/*!50000 SELECT 1 */").trim(),
+            "SELECT 1"
+        );
+        assert_eq!(
+            unwrap_executable_comments("/*!  SELECT 1 */").trim(),
+            "SELECT 1"
+        );
+        assert_eq!(
+            unwrap_executable_comments("/* regular */ SELECT 2").trim(),
+            "SELECT 2"
+        );
+        // An executable comment without a closing marker loses its final two
+        // bytes (treated as the absent marker); it still yields a live token.
+        assert_eq!(unwrap_executable_comments("/*!SELECT 1").trim(), "SELECT");
+        // Backslash escapes keep the closing quote inside the string.
+        assert_eq!(
+            unwrap_executable_comments("'a\\'-- b'").trim(),
+            "'a\\'-- b'"
+        );
+    }
+
+    #[test]
+    fn row_limits_and_locks_are_placed_after_the_lock_clause() {
+        assert_eq!(add_row_limit("SELECT * FROM t", 0), None);
+        assert_eq!(
+            add_row_limit("SELECT * FROM t FOR SHARE", 5).as_deref(),
+            Some("SELECT * FROM t LIMIT 5 FOR SHARE")
+        );
+        assert_eq!(
+            add_row_limit("SELECT * FROM t LOCK IN SHARE MODE", 5).as_deref(),
+            Some("SELECT * FROM t LIMIT 5 LOCK IN SHARE MODE")
+        );
+        assert_eq!(
+            add_row_limit("SELECT * FROM t FOR UPDATE;", 5).as_deref(),
+            Some("SELECT * FROM t LIMIT 5 FOR UPDATE")
+        );
+        assert_eq!(
+            add_row_limit("/*! SELECT * FROM t */", 2).as_deref(),
+            Some("/*! SELECT * FROM t */ LIMIT 2")
+        );
+        assert_eq!(
+            add_row_limit("VALUES ROW(1)", 2).as_deref(),
+            Some("VALUES ROW(1) LIMIT 2")
+        );
+        assert_eq!(
+            add_row_limit("TABLE t", 3).as_deref(),
+            Some("TABLE t LIMIT 3")
+        );
+    }
+
+    #[test]
+    fn target_table_handles_remaining_grammar_edges() {
+        type Case<'a> = (&'a str, Option<(Option<&'a str>, &'a str)>);
+        let cases: &[Case] = &[
+            ("WITH x AS (SELECT 1) SELECT * FROM x", None),
+            ("1 + 1", None),
+            ("REPLACE db.t VALUES (1)", Some((Some("db"), "t"))),
+            (
+                "CREATE TEMPORARY TABLE IF NOT EXISTS db.t (a INT)",
+                Some((Some("db"), "t")),
+            ),
+            ("CREATE UNIQUE INDEX i ON db.t (a)", Some((Some("db"), "t"))),
+            ("CREATE VIEW v AS SELECT 1", None),
+            (
+                "DROP TEMPORARY TABLE IF EXISTS db.t",
+                Some((Some("db"), "t")),
+            ),
+            ("DROP VIEW db.v", None),
+            (
+                "ALTER TABLE db.t RENAME INDEX old TO new",
+                Some((Some("db"), "t")),
+            ),
+            (
+                "ALTER TABLE db.t RENAME KEY old TO new",
+                Some((Some("db"), "t")),
+            ),
+            ("ALTER TABLE db.t RENAME TO", Some((Some("db"), "t"))),
+            ("ALTER TABLE db.t ADD COLUMN x INT", Some((Some("db"), "t"))),
+            ("RENAME TABLE db.t TO", Some((Some("db"), "t"))),
+            ("RENAME TABLE db.t TO other.u", Some((Some("other"), "u"))),
+            ("TRUNCATE TABLE", None),
+            ("LOAD DATA INTO TABLE db.t", Some((Some("db"), "t"))),
+            ("LOAD DATA INTO db.t", None),
+            ("DELETE FROM", None),
+            ("DELETE x, y FROM db.t", Some((Some("db"), "t"))),
+            (
+                "INSERT /* c */ INTO db.t VALUES (1)",
+                Some((Some("db"), "t")),
+            ),
+        ];
+        for (sql, expected) in cases {
+            let actual = target_table(sql);
+            let expected = expected
+                .as_ref()
+                .map(|(schema, table)| (schema.map(str::to_string), table.to_string()));
+            assert_eq!(actual, expected, "{sql}");
+        }
+        // Double-quoted names are string tokens unless ANSI_QUOTES is on, so the
+        // token analyzer cannot prove a target here.
+        assert_eq!(target_table(r#"UPDATE "db"."t" AS x SET a=1"#), None);
+        // UPDATE with an alias but no SET is not a target.
+        assert_eq!(target_table("UPDATE db.t AS x"), None);
+    }
+
+    #[test]
+    fn schema_references_cover_use_describe_on_to_and_functions() {
+        for (sql, expected) in [
+            ("USE `other`", Some("other")),
+            ("USE 1", None),
+            ("DESCRIBE other.t", Some("other")),
+            ("DESC other.t", Some("other")),
+            ("EXPLAIN other.t", Some("other")),
+            ("DESCRIBE t", None),
+            ("SELECT * FROM t ON other.t.id = 1", None),
+            ("CREATE INDEX i ON other.t (a)", Some("other")),
+            ("DROP INDEX i ON other.t", Some("other")),
+            ("RENAME TABLE a TO other.b", Some("other")),
+            ("SELECT * FROM other.t AS x, second.u y", Some("other")),
+            ("SELECT * FROM other.t, second.u", Some("other")),
+            ("INSERT INTO other.t (a) VALUES (1)", Some("other")),
+            ("UPDATE other.t SET a=1", Some("other")),
+            ("DELETE FROM other.t", Some("other")),
+        ] {
+            let schemas = referenced_schemas(sql);
+            if let Some(schema) = expected {
+                assert!(schemas.contains(schema), "{sql}: {schemas:?}");
+            } else {
+                assert!(schemas.is_empty(), "{sql}: {schemas:?}");
+            }
+        }
+        let schemas = referenced_schemas("SELECT * FROM other.t, second.u");
+        assert!(schemas.contains("other"));
+        assert!(schemas.contains("second"));
+        assert!(is_exempt_schema("INFORMATION_SCHEMA"));
+        assert!(!is_exempt_schema("dev"));
+        // Statements with no target and a leading non-word token.
+        assert!(referenced_schemas("1 + 1").is_empty());
+    }
+
+    #[test]
+    fn truncated_input_and_rare_grammar_paths_are_classified() {
+        for sql in ["#", "-", "--", "--\u{1}", "/*", "/", "'", "\"", "`", "/*x*"] {
+            let _ = tokenize(sql);
+        }
+        assert!(tokenize("# no newline").is_empty());
+        assert!(tokenize("-- no newline").is_empty());
+        assert_eq!(tokenize("$x _y 1E+2").len(), 3);
+        for sql in [
+            "a-",
+            "--",
+            "/",
+            "/*",
+            "'abc",
+            "`a\\`",
+            "\"abc",
+            "/* a\nb */",
+        ] {
+            let _ = unwrap_executable_comments(sql);
+        }
+        assert_eq!(
+            unwrap_executable_comments("/*!SELECT 1 */").trim(),
+            "SELECT 1"
+        );
+        assert_eq!(
+            unwrap_executable_comments("/*! SELECT 1 */").trim(),
+            "SELECT 1"
+        );
+        assert!(statement_kind("(SELECT 1)").is_none());
+        assert!(statement_kind("1").is_none());
+        assert!(target_table("UPDATE a.1 SET x=1").is_none());
+        assert_eq!(
+            add_row_limit("SELECT 1 FOR", 2).as_deref(),
+            Some("SELECT 1 FOR LIMIT 2")
+        );
+        assert_eq!(
+            add_row_limit("SELECT 1 LOCK IN UPDATE", 2).as_deref(),
+            Some("SELECT 1 LOCK IN UPDATE LIMIT 2")
+        );
+        assert_eq!(
+            add_row_limit("SELECT", 2).as_deref(),
+            Some("SELECT LIMIT 2")
+        );
+        assert_eq!(
+            add_row_limit("SELECT 1 FOR", 2).as_deref(),
+            Some("SELECT 1 FOR LIMIT 2")
+        );
+        for sql in [
+            "SELECT 1 LOCK IN MODE",
+            "SELECT 1 LOCK IN SHARE X",
+            "SELECT 1 LOCK X SHARE MODE",
+        ] {
+            assert_eq!(
+                add_row_limit(sql, 2).as_deref(),
+                Some(format!("{sql} LIMIT 2").as_str())
+            );
+        }
+        let deep = format!("DELETE FROM {}t", "(".repeat(70));
+        assert!(target_table(&deep).is_none());
+        let _ = target_table("DELETE x, y FROM db.t");
+        let _ = target_table("ALTER TABLE t RENAME x");
+        let _ = target_table("RENAME x TO y");
+        assert!(referenced_schemas("CREATE DATABASE other").contains("other"));
+        for sql in [
+            "ALTER TABLE t RENAME INDEX i TO j",
+            "ALTER TABLE t RENAME KEY i TO j",
+            "ALTER TABLE t RENAME COLUMN i TO j",
+            "RENAME TABLE a TO b",
+            "RENAME TABLE a",
+            "DROP TABLE t",
+            "DROP TABLE",
+            "ON other.t",
+            "USE",
+        ] {
+            let _ = target_table(sql);
+            let _ = referenced_schemas(sql);
+        }
+        assert_eq!(target_table("DROP TABLE t"), Some((None, "t".into())));
+        assert_eq!(target_table("RENAME TABLE a"), Some((None, "a".into())));
+        assert!(referenced_schemas("ON other.t").is_empty());
+        assert!(referenced_schemas("USE").is_empty());
+    }
+
+    #[test]
+    fn result_classification_treats_with_writes_as_side_effects() {
+        assert!(is_result_producing("VALUES ROW(1)"));
+        assert!(is_result_producing("TABLE t"));
+        assert!(!is_result_producing("WITH x AS (SELECT 1) DELETE FROM t"));
+        assert!(!is_result_producing(
+            "WITH x AS (SELECT 1) INSERT INTO t VALUES (1)"
+        ));
+        assert!(!is_result_producing(
+            "WITH x AS (SELECT 1) REPLACE INTO t VALUES (1)"
+        ));
+        assert!(!is_result_producing("WITH x AS (SELECT 1) MERGE INTO t"));
     }
 }

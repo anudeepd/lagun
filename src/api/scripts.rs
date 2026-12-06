@@ -13,9 +13,9 @@ use crate::db::exec::{ExecFailure, run_query, run_query_sets, run_statement};
 use crate::db::pool::Lease;
 use crate::error::ApiError;
 use crate::models::{
-    QueryKillResult, QueryResult, QueryTimings, ScriptQueryError, ScriptQueryRequest,
-    ScriptQueryResult, ScriptQueryValidationResult, SequentialScriptRequest,
-    SequentialScriptResult, SequentialScriptResultSet,
+    QueryKillResult, QueryResult, ScriptQueryError, ScriptQueryRequest, ScriptQueryResult,
+    ScriptQueryValidationResult, SequentialScriptRequest, SequentialScriptResult,
+    SequentialScriptResultSet,
 };
 use crate::state::{AppState, effective_scope, require_db_scope};
 
@@ -32,31 +32,6 @@ const NONTRANSACTIONAL_ENGINES: [&str; 7] = [
     "MERGE",
 ];
 const WRITE_KINDS: [&str; 3] = ["INSERT", "UPDATE", "DELETE"];
-const SCOPE_FAIL_CLOSED_KINDS: [&str; 19] = [
-    "INSERT",
-    "UPDATE",
-    "DELETE",
-    "REPLACE",
-    "MERGE",
-    "CREATE",
-    "DROP",
-    "ALTER",
-    "TRUNCATE",
-    "RENAME",
-    "LOAD",
-    "LOCK",
-    "CALL",
-    "PREPARE",
-    "EXECUTE",
-    "DEALLOCATE",
-    "GRANT",
-    "REVOKE",
-    "WITH",
-];
-const SCOPE_TARGETLESS_OK: [&str; 11] = [
-    "CREATE", "DROP", "ALTER", "TRUNCATE", "RENAME", "LOAD", "LOCK", "INSERT", "UPDATE", "DELETE",
-    "REPLACE",
-];
 
 pub async fn validate_script(
     State(state): State<Arc<AppState>>,
@@ -240,7 +215,7 @@ pub async fn execute_script(
         .map_err(|_| ApiError::conflict("Query execution ID is already active"))?;
     let guard = ScriptGuard {
         registry: state.queries.clone(),
-        key: Some(key),
+        key,
     };
     if active.set_thread(lease.thread_id()) || active.is_cancelled() {
         return Ok(Json(script_failure(
@@ -537,7 +512,7 @@ pub async fn execute_sequential(
         .map_err(|_| ApiError::conflict("Query execution ID is already active"))?;
     let guard = ScriptGuard {
         registry: state.queries.clone(),
-        key: Some(key),
+        key,
     };
     if active.set_thread(lease.thread_id()) {
         // Already cancelled; return a normal failure below.
@@ -580,27 +555,6 @@ pub async fn execute_sequential(
         match result_sets {
             Ok(outcomes) => {
                 executed += 1;
-                if outcomes.is_empty() {
-                    results.push(SequentialScriptResultSet {
-                        statement_index: index,
-                        result_set_index: 0,
-                        sql: statement.clone(),
-                        result: QueryResult {
-                            columns: Vec::new(),
-                            rows: Vec::new(),
-                            row_count: 0,
-                            exec_time_ms: round2(
-                                statement_started.elapsed().as_secs_f64() * 1000.0,
-                            ),
-                            error: None,
-                            affected_rows: None,
-                            insert_id: None,
-                            truncated: false,
-                            execution_id: Some(format!("{}-{index}-0", request.execution_id)),
-                            timings: None,
-                        },
-                    });
-                }
                 for (result_set_index, outcome) in outcomes.into_iter().enumerate() {
                     let row_count = outcome
                         .affected_rows
@@ -726,14 +680,12 @@ pub async fn kill_script(
 
 struct ScriptGuard {
     registry: Arc<crate::query_registry::QueryRegistry>,
-    key: Option<String>,
+    key: String,
 }
 
 impl Drop for ScriptGuard {
     fn drop(&mut self) {
-        if let Some(key) = self.key.take() {
-            self.registry.finish(&key);
-        }
+        self.registry.finish(&self.key);
     }
 }
 
@@ -1162,21 +1114,4 @@ fn preview_statement(statement: &str) -> String {
 
 fn round2(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
-}
-
-// Keep the unused timing model imported for the sequential result shape.
-#[allow(dead_code)]
-fn _timings() -> QueryTimings {
-    QueryTimings::default()
-}
-
-#[allow(dead_code)]
-fn _validation() -> ApiError {
-    validation_error("field", "invalid")
-}
-
-// Keep the scope-fail-closed lists named for future statement classification.
-#[allow(dead_code)]
-fn _scope_kinds() -> (&'static [&'static str], &'static [&'static str]) {
-    (&SCOPE_FAIL_CLOSED_KINDS, &SCOPE_TARGETLESS_OK)
 }

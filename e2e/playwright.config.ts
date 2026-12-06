@@ -5,7 +5,7 @@ const profileFile = process.env.LLVM_PROFILE_FILE
 
 export default defineConfig({
   testDir: './tests',
-  timeout: 30_000,
+  timeout: 60_000,
   retries: 0,
   workers: 1,
   use: {

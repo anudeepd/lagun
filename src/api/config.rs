@@ -155,9 +155,6 @@ pub async fn import_config(
     let Some(file_bytes) = file_bytes else {
         return Err(crate::api::validation_error("file", "Field required"));
     };
-    if file_bytes.len() > CONFIG_IMPORT_MAX_BYTES {
-        return Err(ApiError::too_large("File too large (max 5 MB)"));
-    }
     let text = String::from_utf8(file_bytes)
         .map_err(|error| ApiError::bad_request(format!("Invalid JSON: {error}")))?;
     let payload: Value = serde_json::from_str(&text)

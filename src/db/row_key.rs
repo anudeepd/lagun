@@ -68,3 +68,83 @@ pub fn select_row_key(rows: &[Vec<Value>]) -> Option<RowKey> {
     });
     candidates.into_iter().next().map(|(_, _, _, key)| key)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn picks_the_shortest_non_nullable_unique_key() {
+        let rows = vec![
+            vec![json!("PRIMARY"), json!("id"), json!("")],
+            vec![json!("email"), json!("email"), json!("")],
+            vec![json!("email"), json!("tenant"), json!("")],
+            vec![json!("short"), json!("code"), json!("")],
+        ];
+        let key = select_row_key(&rows).expect("key");
+        assert_eq!(key.kind, "primary");
+        assert_eq!(key.columns, vec!["id"]);
+
+        let rows = vec![
+            vec![json!("b_index"), json!("b"), json!("")],
+            vec![json!("a_index"), json!("a"), json!("")],
+            vec![json!("longer"), json!("x"), json!("")],
+            vec![json!("longer"), json!("y"), json!("")],
+        ];
+        let key = select_row_key(&rows).expect("key");
+        assert_eq!(key.kind, "unique");
+        assert_eq!(key.columns, vec!["a"]);
+
+        // Equal length and no primary: name breaks the tie.
+        let rows = vec![
+            vec![json!("zeta"), json!("z"), json!("")],
+            vec![json!("alpha"), json!("a"), json!("")],
+        ];
+        assert_eq!(select_row_key(&rows).unwrap().columns, vec!["a"]);
+    }
+
+    #[test]
+    fn skips_nullable_incomplete_and_malformed_rows() {
+        assert!(select_row_key(&[]).is_none());
+        assert!(select_row_key(&[vec![json!(1)]]).is_none());
+        assert!(select_row_key(&[vec![json!("idx"), json!(1), json!("")]]).is_none());
+        // Missing nullable cell defaults to a non-nullable empty string.
+        assert_eq!(
+            select_row_key(&[vec![json!("idx"), json!("id")]])
+                .unwrap()
+                .columns,
+            vec!["id"]
+        );
+        // Any nullable column disqualifies the index.
+        assert!(
+            select_row_key(&[
+                vec![json!("idx"), json!("a"), json!("")],
+                vec![json!("idx"), json!("b"), json!("YES")],
+            ])
+            .is_none()
+        );
+        // A row with a missing column name disqualifies the whole index.
+        assert!(
+            select_row_key(&[
+                vec![json!("idx"), json!("a"), json!("")],
+                vec![json!("idx"), json!(null), json!("")],
+            ])
+            .is_none()
+        );
+        // Non-string index names are ignored entirely.
+        assert!(select_row_key(&[vec![json!(3), json!("id"), json!("")]]).is_none());
+    }
+
+    #[test]
+    fn primary_wins_even_when_a_unique_key_is_shorter() {
+        let rows = vec![
+            vec![json!("uniq"), json!("u"), json!("")],
+            vec![json!("PRIMARY"), json!("a"), json!("")],
+            vec![json!("PRIMARY"), json!("b"), json!("")],
+        ];
+        let key = select_row_key(&rows).unwrap();
+        assert_eq!(key.kind, "primary");
+        assert_eq!(key.columns, vec!["a", "b"]);
+    }
+}
