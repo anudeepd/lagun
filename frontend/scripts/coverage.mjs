@@ -26,6 +26,7 @@ const coreUi = [
   "src/components/ui/Input.tsx",
   "src/components/ui/LimitSelect.tsx",
   "src/components/ui/Modal.tsx",
+  "src/components/ui/overlayRoot.ts",
   "src/components/ui/Select.tsx",
   "src/components/ui/ToastViewport.tsx",
   "src/components/ui/Tooltip.tsx",

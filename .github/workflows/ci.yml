@@ -52,6 +52,8 @@ jobs:
       - run: npm ci
       - run: npm run lint
       - run: npm test
+      - name: Coverage thresholds
+        run: npm run test:coverage
       - run: npm run build
       - name: Committed bundle is current
         run: git diff --exit-code -- ../static

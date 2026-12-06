@@ -143,6 +143,20 @@ impl TestServer {
 
 impl Drop for TestServer {
     fn drop(&mut self) {
+        // Ask the server to exit normally so any coverage/profile flush runs.
+        // Fall back to SIGKILL if it does not stop promptly.
+        #[cfg(unix)]
+        {
+            let pid = self.child.id().to_string();
+            let _ = Command::new("kill").args(["-TERM", &pid]).status();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if self.child.try_wait().ok().flatten().is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
         let _ = std::fs::remove_dir_all(&self.root);

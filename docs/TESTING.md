@@ -51,6 +51,32 @@ the sidebar only sees schemas the tests create. Integration tests use
   inventory, retention purge.
 - Static shell, hashed asset caching, API 404, health and readiness.
 
+## Coverage
+
+Frontend unit coverage:
+
+```bash
+cd frontend
+npm run test:coverage
+```
+
+The script enforces 100% line and branch coverage across every runtime source
+file. The current run is 100% lines, 100% branches, 99.92% statements, and
+99.45% functions.
+
+Rust coverage, including the live integration suite:
+
+```bash
+cargo llvm-cov clean --workspace
+cargo llvm-cov --no-report --lib
+cargo llvm-cov --no-report --test integration -- --ignored --test-threads=1
+cargo llvm-cov report --summary-only
+```
+
+The current run is 67.18% lines, 64.20% functions, and 66.38% regions. Browser
+end-to-end coverage is separate and is not included in that number because the
+e2e suite runs the release binary without instrumentation.
+
 ## Running the full check
 
 ```bash

@@ -10,6 +10,9 @@ frontend/node_modules
 frontend/dist/
 frontend/test-results/
 
+# Coverage
+/coverage/
+
 # E2E
 e2e/node_modules
 e2e/test-results/
