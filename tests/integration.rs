@@ -2013,6 +2013,143 @@ async fn table_management_validation_and_missing_targets_are_reported() {
         .await;
 }
 
+#[cfg(feature = "test-faults")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires MariaDB on 127.0.0.1:3307"]
+async fn script_execution_faults_are_reported() {
+    require_mysql();
+    let admin = TestServer::start(None, &[]).await;
+    let database = database_name("lagun_script_faults");
+    let admin_session = admin.create_session("dev").await;
+    admin
+        .execute(&admin_session, &format!("CREATE DATABASE `{database}`"))
+        .await;
+    admin
+        .execute(
+            &admin_session,
+            &format!("CREATE TABLE `{database}`.items (id INT PRIMARY KEY)"),
+        )
+        .await;
+    let cases = [
+        (
+            "mysql:@@innodb_lock_wait_timeout",
+            "SCRIPT_EXECUTION_FAILED",
+            false,
+        ),
+        (
+            "mysql:SET SESSION innodb_lock_wait_timeout",
+            "SCRIPT_EXECUTION_FAILED",
+            false,
+        ),
+        ("mysql:START TRANSACTION", "SCRIPT_EXECUTION_FAILED", false),
+        ("mysql:COMMIT", "SCRIPT_EXECUTION_FAILED", true),
+        ("timeout:INSERT INTO", "MAX_RUNTIME_EXCEEDED", false),
+        ("cancelled:INSERT INTO", "SCRIPT_EXECUTION_FAILED", false),
+    ];
+    for (index, (fault, code, rolled_back)) in cases.into_iter().enumerate() {
+        let server = TestServer::start_with(None, &[], None, &[("LAGUN_TEST_FAULT", fault)]).await;
+        let session = server.create_session(&database).await;
+        let (status, body) = script_json(
+            &server,
+            &session,
+            "",
+            json!({
+                "execution_id": format!("fault-{index}"),
+                "sql": format!("INSERT INTO `{database}`.items VALUES ({})", index + 1)
+            }),
+        )
+        .await;
+        assert_eq!(status, 200, "{fault}: {body}");
+        assert_eq!(body["ok"], false, "{fault}: {body}");
+        assert_eq!(body["error"]["code"], code, "{fault}: {body}");
+        assert_eq!(body["rolled_back"], rolled_back, "{fault}: {body}");
+    }
+    admin
+        .execute(&admin_session, &format!("DROP DATABASE `{database}`"))
+        .await;
+}
+
+#[cfg(feature = "test-faults")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires MariaDB on 127.0.0.1:3307"]
+async fn query_export_and_import_faults_are_reported() {
+    require_mysql();
+    let admin = TestServer::start(None, &[]).await;
+    let database = database_name("lagun_io_faults");
+    let admin_session = admin.create_session("dev").await;
+    admin
+        .execute(&admin_session, &format!("CREATE DATABASE `{database}`"))
+        .await;
+    admin
+        .execute(
+            &admin_session,
+            &format!("CREATE TABLE `{database}`.items (id INT PRIMARY KEY, name VARCHAR(20))"),
+        )
+        .await;
+    admin
+        .execute(
+            &admin_session,
+            &format!("INSERT INTO `{database}`.items VALUES (1, 'one')"),
+        )
+        .await;
+
+    let query_server =
+        TestServer::start_with(None, &[], None, &[("LAGUN_TEST_FAULT", "timeout:SELECT")]).await;
+    let query_session = query_server.create_session(&database).await;
+    let query = query_server.query(&query_session, "SELECT 1").await;
+    assert!(
+        query["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("execution limit")),
+        "{query}"
+    );
+
+    let cancel_server =
+        TestServer::start_with(None, &[], None, &[("LAGUN_TEST_FAULT", "cancelled:SELECT")]).await;
+    let cancel_session = cancel_server.create_session(&database).await;
+    let query = cancel_server.query(&cancel_session, "SELECT 1").await;
+    assert!(query["error"].is_string(), "{query}");
+
+    let export_server = TestServer::start(None, &[]).await;
+    let export_session = export_server.create_session(&database).await;
+    let response = export_server
+        .client()
+        .post(format!(
+            "{}/api/v1/sessions/{export_session}/export",
+            export_server.base
+        ))
+        .json(&json!({"database": database, "table": "missing_export"}))
+        .send()
+        .await
+        .expect("fault export");
+    assert_eq!(response.status().as_u16(), 200);
+    let body = response.text().await.expect("export body");
+    assert!(body.contains("FAILED"), "{body}");
+
+    let import_server =
+        TestServer::start_with(None, &[], None, &[("LAGUN_TEST_FAULT", "mysql:INSERT")]).await;
+    let import_session = import_server.create_session(&database).await;
+    let (status, body) = import_request(
+        &import_server,
+        &import_session,
+        "",
+        Some(json!({"database": database, "table": "items", "format": "csv"})),
+        Some(
+            b"id,name
+2,two
+"
+            .to_vec(),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["ok"], false, "{body}");
+
+    admin
+        .execute(&admin_session, &format!("DROP DATABASE `{database}`"))
+        .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires MariaDB on 127.0.0.1:3307"]
 async fn session_validation_missing_records_and_probe_errors_are_reported() {
@@ -5313,14 +5450,18 @@ async fn cli_commands_reject_bad_arguments_and_read_audit_events() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("a command is required"));
 
     let mut command = Command::new(binary);
-    command.args(["serve", "--ldap-config", "/definitely/missing.yaml"]);
+    command
+        .args(["serve", "--ldap-config", "/definitely/missing.yaml"])
+        .arg("--no-open");
     env(&mut command);
     let output = command.output().expect("missing ldap");
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("does not exist"));
 
     let mut command = Command::new(binary);
-    command.args(["serve", "--connections-config", "/definitely/missing.yaml"]);
+    command
+        .args(["serve", "--connections-config", "/definitely/missing.yaml"])
+        .arg("--no-open");
     env(&mut command);
     let output = command.output().expect("missing connections");
     assert_eq!(output.status.code(), Some(1));
@@ -5329,7 +5470,9 @@ async fn cli_commands_reject_bad_arguments_and_read_audit_events() {
     let bad_ldap = directory.path().join("bad-ldap.yaml");
     std::fs::write(&bad_ldap, "ldap: [").unwrap();
     let mut command = Command::new(binary);
-    command.args(["serve", "--ldap-config", bad_ldap.to_str().unwrap()]);
+    command
+        .args(["serve", "--ldap-config", bad_ldap.to_str().unwrap()])
+        .arg("--no-open");
     env(&mut command);
     let output = command.output().expect("bad ldap config");
     assert_eq!(output.status.code(), Some(1));
@@ -5347,7 +5490,8 @@ async fn cli_commands_reject_bad_arguments_and_read_audit_events() {
     command
         .args(["serve", "--ldap-config", good_ldap.to_str().unwrap()])
         .arg("--connections-config")
-        .arg(&bad_connections);
+        .arg(&bad_connections)
+        .arg("--no-open");
     env(&mut command);
     let output = command.output().expect("bad connections config");
     assert_eq!(output.status.code(), Some(1));

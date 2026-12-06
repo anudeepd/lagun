@@ -13,6 +13,7 @@ readme = "README.md"
 # binary stays free of the ldap3/rustls dependency tree. The migration from
 # the in-tree LDAP path lands separately.
 ldap = ["dep:ldapgate"]
+test-faults = []
 
 [dependencies]
 axum = { version = "0.8", features = ["macros", "http2", "multipart"] }

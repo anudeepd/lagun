@@ -37,6 +37,34 @@ pub struct ExecOutcome {
     pub value_serialize_ms: f64,
 }
 
+#[cfg(feature = "test-faults")]
+fn parse_injected_fault(spec: &str, sql: &str) -> Option<ExecFailure> {
+    for rule in spec.split('|') {
+        let Some((kind, needle)) = rule.split_once(':') else {
+            continue;
+        };
+        if !needle.is_empty() && sql.contains(needle) {
+            return Some(match kind {
+                "timeout" => ExecFailure::Timeout,
+                "cancelled" => ExecFailure::Cancelled,
+                _ => ExecFailure::Mysql(format!("injected SQL fault: {kind}")),
+            });
+        }
+    }
+    None
+}
+
+#[cfg(feature = "test-faults")]
+fn injected_fault(sql: &str) -> Option<ExecFailure> {
+    let spec = std::env::var("LAGUN_TEST_FAULT").ok()?;
+    parse_injected_fault(&spec, sql)
+}
+
+#[cfg(not(feature = "test-faults"))]
+fn injected_fault(_: &str) -> Option<ExecFailure> {
+    None
+}
+
 pub async fn set_database(lease: &mut Lease, database: &str) -> Result<(), ExecFailure> {
     let quoted = crate::db::util::quote_ident(database)
         .map_err(|error| ExecFailure::Mysql(error.to_string()))?;
@@ -60,6 +88,9 @@ pub async fn run_query_sets(
     max_rows: u64,
     max_runtime: Duration,
 ) -> Result<Vec<ExecOutcome>, ExecFailure> {
+    if let Some(fault) = injected_fault(sql) {
+        return Err(fault);
+    }
     let started = Instant::now();
     let conn = lease.conn();
     let result = tokio::time::timeout(max_runtime, async {
@@ -161,6 +192,9 @@ pub async fn run_query(
     max_rows: u64,
     max_runtime: Duration,
 ) -> Result<ExecOutcome, ExecFailure> {
+    if let Some(fault) = injected_fault(sql) {
+        return Err(fault);
+    }
     let setup_started = Instant::now();
     let _ = setup_started;
     let started = Instant::now();
@@ -232,6 +266,9 @@ pub async fn run_statement(
     sql: &str,
     max_runtime: Duration,
 ) -> Result<(i64, Option<i64>), ExecFailure> {
+    if let Some(fault) = injected_fault(sql) {
+        return Err(fault);
+    }
     let conn = lease.conn();
     let result = tokio::time::timeout(max_runtime, async {
         let query_result = conn
@@ -271,4 +308,27 @@ pub fn format_mysql_error(error: &mysql_async::Error) -> String {
 
 pub fn elapsed_ms(started: Instant) -> f64 {
     (started.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0
+}
+
+#[cfg(all(test, feature = "test-faults"))]
+mod test_faults {
+    use super::*;
+
+    #[test]
+    fn injected_fault_parsing_covers_kinds_and_skips_bad_rules() {
+        assert!(matches!(
+            parse_injected_fault("timeout:SELECT", "SELECT 1"),
+            Some(ExecFailure::Timeout)
+        ));
+        assert!(matches!(
+            parse_injected_fault("cancelled:SELECT", "SELECT 1"),
+            Some(ExecFailure::Cancelled)
+        ));
+        assert!(matches!(
+            parse_injected_fault("mysql:SELECT", "SELECT 1"),
+            Some(ExecFailure::Mysql(_))
+        ));
+        assert!(parse_injected_fault("timeout:INSERT", "SELECT 1").is_none());
+        assert!(parse_injected_fault("badrule|:pattern|timeout:", "SELECT 1").is_none());
+    }
 }

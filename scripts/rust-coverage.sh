@@ -27,8 +27,8 @@ trap stop_services EXIT
 
 cargo +nightly llvm-cov clean --workspace
 rm -rf "$TARGET/debug/build/lagun"
-cargo +nightly llvm-cov --branch --no-report --lib
-cargo +nightly llvm-cov --branch --no-report --test integration -- --ignored --test-threads=1
+cargo +nightly llvm-cov --branch --no-report --features test-faults --lib
+cargo +nightly llvm-cov --branch --no-report --features test-faults --test integration -- --ignored --test-threads=1
 
 SERVER_BIN="$(
   find "$TARGET/debug/build/lagun" -path '*/out/*' -type f -perm -111 -name 'lagun' \
