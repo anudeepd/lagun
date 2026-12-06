@@ -321,3 +321,94 @@ fn origin_allowed(request: &Request, origin: &str) -> bool {
 pub fn round2(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audit_details_covers_empty_invalid_and_redaction() {
+        assert!(audit_details(b"").is_none());
+        assert_eq!(
+            audit_details(b"not json").as_deref(),
+            Some("[unparseable request body omitted]")
+        );
+        let redacted =
+            audit_details(br#"{"password":"x","nested":{"token":"y"},"ok":1}"#).expect("details");
+        assert!(redacted.contains("\"password\":\"***\""), "{redacted}");
+        assert!(redacted.contains("\"token\":\"***\""), "{redacted}");
+        assert!(redacted.contains("\"ok\":1"), "{redacted}");
+        assert_eq!(
+            redact(serde_json::json!([1, "x"])),
+            serde_json::json!([1, "x"])
+        );
+    }
+
+    #[test]
+    fn cap_details_truncates_at_the_limit() {
+        assert_eq!(cap_details("short".into()), "short");
+        let long = "x".repeat(AUDIT_MAX_DETAILS_CHARS + 10);
+        let capped = cap_details(long);
+        assert!(capped.ends_with(AUDIT_TRUNCATED));
+        assert_eq!(
+            capped.chars().count(),
+            AUDIT_MAX_DETAILS_CHARS + AUDIT_TRUNCATED.chars().count()
+        );
+    }
+
+    #[test]
+    fn secret_keys_and_session_paths_cover_names() {
+        for key in [
+            "password",
+            "SECRET",
+            "csrf_token",
+            "api-key",
+            "authorization",
+            "cookies",
+            "credentials",
+        ] {
+            assert!(is_secret_key(key), "{key}");
+        }
+        assert!(!is_secret_key("username"));
+        assert_eq!(
+            session_id_from_path("/api/v1/sessions/abc/query").as_deref(),
+            Some("abc")
+        );
+        assert_eq!(session_id_from_path("/api/v1/sessions/probe"), None);
+        assert_eq!(session_id_from_path("/api/v1/sessions/"), None);
+        assert_eq!(session_id_from_path("/healthz"), None);
+    }
+
+    #[test]
+    fn origin_allowed_checks_host_and_forwarded_host() {
+        let request = Request::builder()
+            .header(header::HOST, "example.test")
+            .header("x-forwarded-host", "proxy.test, other")
+            .body(Body::empty())
+            .expect("request");
+        assert!(origin_allowed(&request, "http://example.test"));
+        assert!(origin_allowed(&request, "https://example.test:443"));
+        assert!(origin_allowed(&request, "http://proxy.test:80"));
+        assert!(!origin_allowed(&request, "http://other.test"));
+        assert!(!origin_allowed(&request, "not a url"));
+        assert!(!origin_allowed(&request, "mailto:user@example.test"));
+
+        let bare = Request::builder().body(Body::empty()).expect("bare");
+        assert!(!origin_allowed(&bare, "http://example.test"));
+    }
+
+    #[test]
+    fn is_json_and_rounding_cover_headers() {
+        let mut headers = axum::http::HeaderMap::new();
+        assert!(!is_json(&headers));
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        assert!(is_json(&headers));
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        assert!(!is_json(&headers));
+        assert_eq!(round2(1.234), 1.23);
+        assert_eq!(round2(-1.235), -1.24);
+    }
+}

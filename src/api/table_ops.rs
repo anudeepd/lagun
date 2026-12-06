@@ -47,6 +47,12 @@ pub async fn create_table(
     )
     .await?;
     let mut lease = opened.lease;
+    if request.columns.is_empty() {
+        return Err(validation_error(
+            "columns",
+            "At least one column definition is required",
+        ));
+    }
     let mut column_definitions = Vec::new();
     let mut primary_columns = Vec::new();
     for column in &request.columns {
@@ -434,7 +440,7 @@ pub async fn drop_column(
 }
 
 fn map_value_error(result: Result<String, ValueError>) -> Result<String, ApiError> {
-    result.map_err(|error| ApiError::internal(error.to_string()))
+    result.map_err(|error| ApiError::bad_request(error.to_string()))
 }
 
 fn sql_string(value: &str) -> String {

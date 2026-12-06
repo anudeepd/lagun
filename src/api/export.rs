@@ -1036,3 +1036,183 @@ fn safe_filename_part(value: &str) -> String {
         sanitized
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn request(value: serde_json::Value) -> ExportRequest {
+        serde_json::from_value(value).expect("valid export request")
+    }
+
+    fn base_request() -> ExportRequest {
+        request(json!({"database": "app", "table": "items"}))
+    }
+
+    fn session(
+        selected: &[&str],
+        managed: bool,
+        default_db: Option<&str>,
+    ) -> crate::models::SessionRead {
+        crate::models::SessionRead {
+            id: "session".into(),
+            name: "session".into(),
+            host: "localhost".into(),
+            port: 3306,
+            username: "dev".into(),
+            default_db: default_db.map(str::to_string),
+            query_limit: 100,
+            ssl_enabled: false,
+            selected_databases: selected.iter().map(|value| value.to_string()).collect(),
+            managed_selected_databases: if managed {
+                selected.iter().map(|value| value.to_string()).collect()
+            } else {
+                Vec::new()
+            },
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            managed,
+            is_default: false,
+        }
+    }
+
+    #[test]
+    fn validate_request_covers_format_and_csv_options() {
+        let mut valid = base_request();
+        valid.format = "csv".into();
+        valid.csv_encoding = "ascii".into();
+        assert!(validate_request(&valid).is_ok());
+
+        for (index, mutate) in [
+            |request: &mut ExportRequest| request.format = "xml".into(),
+            |request: &mut ExportRequest| request.batch_size = 0,
+            |request: &mut ExportRequest| request.batch_size = 10_001,
+            |request: &mut ExportRequest| request.insert_mode = "many".into(),
+            |request: &mut ExportRequest| request.csv_delimiter = "ab".into(),
+            |request: &mut ExportRequest| request.csv_quotechar = "ab".into(),
+            |request: &mut ExportRequest| request.csv_escapechar = "ab".into(),
+            |request: &mut ExportRequest| request.csv_delimiter.clear(),
+            |request: &mut ExportRequest| request.csv_lineterminator = "x".into(),
+            |request: &mut ExportRequest| {
+                request.csv_delimiter = ",".into();
+                request.csv_quotechar = ",".into();
+            },
+            |request: &mut ExportRequest| {
+                request.csv_delimiter = ",".into();
+                request.csv_escapechar = ",".into();
+            },
+            |request: &mut ExportRequest| {
+                request.sql = Some("SELECT * FROM items".into());
+                request.format = "delete".into();
+            },
+            |request: &mut ExportRequest| {
+                request.sql = Some("SELECT * FROM items".into());
+                request.format = "delete+insert".into();
+            },
+            |request: &mut ExportRequest| {
+                request.pk_values =
+                    Some(vec![json!({"id": 1}).as_object().expect("object").clone()]);
+                request.table = None;
+                request.sql = Some("SELECT * FROM items".into());
+            },
+            |request: &mut ExportRequest| request.pk_values = Some(Vec::new()),
+            |request: &mut ExportRequest| {
+                request.pk_values = Some(vec![serde_json::Map::new()]);
+            },
+            |request: &mut ExportRequest| {
+                request.pk_values = Some(vec![
+                    json!({"bad\0column": 1})
+                        .as_object()
+                        .expect("object")
+                        .clone(),
+                ]);
+            },
+            |request: &mut ExportRequest| request.csv_encoding = "utf-16le".into(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut request = base_request();
+            mutate(&mut request);
+            assert!(validate_request(&request).is_err(), "case {index}");
+        }
+    }
+
+    #[test]
+    fn build_select_covers_sql_table_and_key_forms() {
+        let mut request = base_request();
+        request.sql = Some(" SELECT * FROM items ".into());
+        assert_eq!(build_select(&request).expect("sql"), "SELECT * FROM items");
+
+        request.sql = Some("SELECT 1; SELECT 2".into());
+        assert!(build_select(&request).is_err());
+        request.sql = Some("SELECT 'unterminated".into());
+        assert!(build_select(&request).is_err());
+        request.sql = None;
+        request.table = None;
+        assert!(build_select(&request).is_err());
+
+        request.table = Some("bad\0table".into());
+        assert!(build_select(&request).is_err());
+        request.table = Some("items".into());
+        request.database = "bad\0database".into();
+        assert!(build_select(&request).is_err());
+
+        request.database = "app".into();
+        request.pk_values = Some(vec![
+            json!({"id": null}).as_object().expect("object").clone(),
+            json!({"id": 7, "name": "x"})
+                .as_object()
+                .expect("object")
+                .clone(),
+        ]);
+        let sql = build_select(&request).expect("keys");
+        assert!(sql.contains("`id` IS NULL"), "{sql}");
+        assert!(sql.contains("`id` = 7"), "{sql}");
+        assert!(sql.contains("`name` = 'x'"), "{sql}");
+
+        request.pk_values = Some(vec![
+            json!({"bad\0column": 1})
+                .as_object()
+                .expect("object")
+                .clone(),
+        ]);
+        assert!(build_select(&request).is_err());
+    }
+
+    #[test]
+    fn raw_export_sql_rejects_executable_files_and_functions() {
+        let open = session(&[], false, None);
+        assert!(validate_raw_export_sql("SELECT * FROM items", &open).is_ok());
+        for sql in [
+            "/*!50000 SELECT * FROM items */",
+            "UPDATE items SET id=1",
+            "SELECT * FROM items INTO OUTFILE '/tmp/x'",
+            "SELECT * FROM items INTO DUMPFILE '/tmp/x'",
+            "SELECT LOAD_FILE('/etc/passwd')",
+            "SELECT SLEEP(1)",
+            "SELECT BENCHMARK(1, 1)",
+        ] {
+            assert!(validate_raw_export_sql(sql, &open).is_err(), "{sql}");
+        }
+        assert!(validate_raw_export_sql("SELECT SLEEP FROM items", &open).is_ok());
+
+        let scoped = session(&["app"], false, Some("app"));
+        assert!(validate_raw_export_sql("SELECT * FROM app.items", &scoped).is_ok());
+        assert!(
+            validate_raw_export_sql("SELECT * FROM information_schema.tables", &scoped).is_ok()
+        );
+        assert!(validate_raw_export_sql("SELECT * FROM other.items", &scoped).is_err());
+    }
+
+    #[test]
+    fn filename_parts_are_sanitized_and_never_empty() {
+        assert_eq!(safe_filename_part("app.items-1"), "app.items-1");
+        assert_eq!(safe_filename_part("app/items name"), "app_items_name");
+        assert_eq!(safe_filename_part(""), "export");
+        assert_eq!(safe_filename_part("!!!"), "___");
+        assert_eq!(sql_string("O'Brien"), "'O''Brien'");
+    }
+}

@@ -116,5 +116,22 @@ mod tests {
         assert!(host_allowed(&config, "10.2.3.4"));
         assert!(!host_allowed(&config, "11.2.3.4"));
         assert!(!host_allowed(&config, ""));
+        assert!(!host_allowed(&config, "not-an-ip"));
+        assert!(require_host_allowed(&config, "db.internal").is_ok());
+        assert!(require_host_allowed(&config, "outside.test").is_err());
+        let open = config_with(&[]);
+        assert!(host_allowed(&open, "anything.test"));
+    }
+
+    #[test]
+    fn system_databases_are_filtered_case_insensitively() {
+        let databases = vec![
+            "app".to_string(),
+            "information_schema".to_string(),
+            "MYSQL".to_string(),
+            "sys".to_string(),
+            "performance_schema".to_string(),
+        ];
+        assert_eq!(filter_system_databases(databases), vec!["app".to_string()]);
     }
 }

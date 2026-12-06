@@ -205,4 +205,86 @@ mod tests {
         assert!(validate_col_type("INT; DROP TABLE x").is_err());
         assert!(validate_col_type("VARCHAR('x')").is_err());
     }
+
+    #[test]
+    fn validates_engines_indexes_and_charsets() {
+        assert_eq!(validate_engine("innodb").expect("engine"), "InnoDB");
+        assert!(validate_engine("rocket").is_err());
+        assert_eq!(validate_index_type("hash").expect("index"), "HASH");
+        assert!(validate_index_type("btree-ish").is_err());
+        assert_eq!(validate_charset("utf8mb4").expect("charset"), "utf8mb4");
+        assert!(validate_charset("utf8 mb4").is_err());
+        assert_eq!(
+            validate_collation("utf8mb4_unicode_ci").expect("collation"),
+            "utf8mb4_unicode_ci"
+        );
+        assert!(validate_collation("bad-collation").is_err());
+        assert!(validate_col_type("SELECT * FROM t").is_err());
+        assert!(validate_col_type("INT--x").is_err());
+    }
+
+    #[test]
+    fn escapes_literals_and_defaults() {
+        assert_eq!(
+            escape_string_literal("O'Brien").expect("literal"),
+            "O''Brien"
+        );
+        assert_eq!(escape_string_literal("a\\b").expect("backslash"), "a\\\\b");
+        assert!(escape_string_literal("a;b").is_err());
+        assert!(escape_string_literal("a--b").is_err());
+        assert!(escape_string_literal("a/*b").is_err());
+
+        assert_eq!(format_default_clause(None, false).expect("none"), "");
+        assert_eq!(
+            format_default_clause(Some("x"), true).expect("literal"),
+            " DEFAULT 'x'"
+        );
+        assert_eq!(
+            format_default_clause(Some("NULL"), false).expect("null"),
+            " DEFAULT NULL"
+        );
+        assert_eq!(
+            format_default_clause(Some("CURRENT_TIMESTAMP"), false).expect("timestamp"),
+            " DEFAULT CURRENT_TIMESTAMP"
+        );
+        assert_eq!(
+            format_default_clause(Some("CURRENT_TIMESTAMP(6)"), false).expect("precision"),
+            " DEFAULT CURRENT_TIMESTAMP(6)"
+        );
+        assert_eq!(
+            format_default_clause(Some("UUID()"), false).expect("uuid"),
+            " DEFAULT (UUID())"
+        );
+        assert_eq!(
+            format_default_clause(Some("RAND()"), false).expect("rand"),
+            " DEFAULT (RAND())"
+        );
+        assert_eq!(
+            format_default_clause(Some("plain"), false).expect("plain"),
+            " DEFAULT 'plain'"
+        );
+    }
+
+    #[test]
+    fn escapes_json_scalars_and_structures() {
+        assert_eq!(escape_json_value(&Value::Bool(true)).expect("bool"), "1");
+        assert_eq!(escape_json_value(&Value::Bool(false)).expect("bool"), "0");
+        assert_eq!(escape_json_value(&Value::from(42)).expect("int"), "42");
+        assert_eq!(
+            escape_json_value(&Value::from(u64::MAX)).expect("uint"),
+            u64::MAX.to_string()
+        );
+        assert_eq!(escape_json_value(&Value::from(1.5)).expect("float"), "1.5");
+        assert_eq!(
+            escape_json_value(&Value::String("a\0b".into())).expect("nul"),
+            "CONVERT(0x610062 USING utf8mb4)"
+        );
+        assert_eq!(
+            escape_json_value(&serde_json::json!({"a": 1})).expect("object"),
+            "'{\"a\":1}'"
+        );
+        let error = ValueError::new("bad");
+        assert_eq!(error.to_string(), "bad");
+        assert!(std::error::Error::source(&error).is_none());
+    }
 }

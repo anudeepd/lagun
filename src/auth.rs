@@ -433,3 +433,71 @@ fn allowed_list(document: &serde_yaml::Value) -> Result<Vec<String>, PolicyError
 pub fn valid_username(value: &str) -> bool {
     !value.is_empty() && value.len() <= 128 && !value.contains('\0')
 }
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+
+    fn policy(users: &[&str]) -> serde_yaml::Value {
+        serde_yaml::Value::Mapping(
+            [(
+                serde_yaml::Value::String("ldap".into()),
+                serde_yaml::Value::Mapping(
+                    [(
+                        serde_yaml::Value::String("allowed_users".into()),
+                        serde_yaml::Value::Sequence(
+                            users
+                                .iter()
+                                .map(|user| serde_yaml::Value::String((*user).into()))
+                                .collect(),
+                        ),
+                    )]
+                    .into_iter()
+                    .collect(),
+                ),
+            )]
+            .into_iter()
+            .collect(),
+        )
+    }
+
+    #[test]
+    fn mutate_allowed_adds_deduplicates_and_removes() {
+        let mut document = policy(&["alice", " bob ", ""]);
+        let allowed = mutate_allowed(&mut document, "Alice", true).expect("add");
+        assert_eq!(allowed, vec!["alice", "bob"]);
+        let allowed = mutate_allowed(&mut document, "alice", false).expect("remove");
+        assert_eq!(allowed, vec!["bob"]);
+        let allowed = mutate_allowed(&mut document, "ALICE", false).expect("remove case");
+        assert_eq!(allowed, vec!["bob"]);
+        assert_eq!(allowed_list(&document).expect("list"), vec!["bob"]);
+    }
+
+    #[test]
+    fn policy_shapes_are_validated() {
+        let mut missing = serde_yaml::Value::Mapping(Default::default());
+        assert!(mutate_allowed(&mut missing, "alice", true).is_err());
+        assert!(allowed_list(&missing).is_err());
+        let mut wrong = policy(&[]);
+        if let Some(ldap) = wrong
+            .get_mut("ldap")
+            .and_then(|value| value.as_mapping_mut())
+        {
+            ldap.insert(
+                serde_yaml::Value::String("allowed_users".into()),
+                serde_yaml::Value::String("alice".into()),
+            );
+        }
+        assert!(mutate_allowed(&mut wrong, "alice", true).is_err());
+        assert!(allowed_list(&wrong).is_err());
+    }
+
+    #[test]
+    fn usernames_are_nonempty_and_bounded() {
+        assert!(valid_username("alice"));
+        assert!(!valid_username(""));
+        assert!(!valid_username(&"x".repeat(129)));
+        assert!(!valid_username("bad\0name"));
+        assert!(valid_username(&"x".repeat(128)));
+    }
+}

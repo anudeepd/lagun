@@ -172,7 +172,15 @@ fn read_or_create_key_file(path: &Path) -> std::io::Result<String> {
     }
     match read_key_file(path) {
         Ok(Some(key)) => return Ok(key),
-        Ok(None) => {}
+        Ok(None) => {
+            // An empty key file cannot be used. Remove it so the create path
+            // below can install a fresh key.
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
@@ -318,5 +326,71 @@ mod tests {
         let plain = decrypt_with_passphrase(&token, "pass", b"0123456789abcdef").unwrap();
         assert_eq!(&*plain, "secret");
         assert!(decrypt_with_passphrase(&token, "wrong", b"0123456789abcdef").is_err());
+    }
+
+    #[test]
+    fn salts_round_trip_and_reject_invalid_base64() {
+        assert_eq!(
+            decode_salt(&encode_salt(b"0123456789abcdef")).unwrap(),
+            b"0123456789abcdef"
+        );
+        assert!(decode_salt("not base64!").is_err());
+    }
+
+    #[test]
+    fn file_fallback_creates_reuses_and_repairs_a_key() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("nested").join("master.key");
+        let config = CryptoConfig {
+            keyring_service: "lagun-test".into(),
+            keyring_account: "unused".into(),
+            fallback_key_path: path.clone(),
+            disable_keyring: true,
+        };
+        let first = file_fernet(&config).expect("create key");
+        let key = std::fs::read_to_string(&path).unwrap();
+        assert!(!key.trim().is_empty());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let second = file_fernet(&config).expect("reuse key");
+        assert_eq!(second.decrypt(&first.encrypt(b"x")).unwrap(), b"x");
+
+        std::fs::write(&path, "").unwrap();
+        assert!(file_fernet(&config).is_some());
+        std::fs::write(&path, "not-a-fernet-key").unwrap();
+        assert!(file_fernet(&config).is_none());
+    }
+
+    #[tokio::test]
+    async fn invalid_tokens_and_missing_keys_report_errors() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = CryptoConfig {
+            keyring_service: "lagun-test".into(),
+            keyring_account: "unused".into(),
+            fallback_key_path: directory.path().join("master.key"),
+            disable_keyring: true,
+        };
+        let crypto = Crypto::new(config);
+        assert!(crypto.decrypt_password("not-a-token").await.is_err());
+        assert!(!crypto.fallback_key_path().as_os_str().is_empty());
+
+        let missing = Crypto::new(CryptoConfig {
+            keyring_service: "lagun-test".into(),
+            keyring_account: "unused".into(),
+            fallback_key_path: directory.path().join("missing-dir").join("key"),
+            disable_keyring: true,
+        });
+        assert!(missing.encrypt_password("secret").await.is_ok());
+    }
+
+    #[test]
+    fn passphrase_decryption_rejects_bad_tokens() {
+        assert!(decrypt_with_passphrase("not-a-token", "pass", b"salt").is_err());
     }
 }

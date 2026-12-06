@@ -927,4 +927,111 @@ mod tests {
             Some("UPDATE")
         );
     }
+    #[test]
+    fn target_table_covers_every_supported_verb() {
+        let cases = [
+            (
+                "INSERT LOW_PRIORITY IGNORE INTO db.t (a) VALUES (1)",
+                Some(("db", "t")),
+            ),
+            ("REPLACE LOW_PRIORITY db.t VALUES (1)", Some(("db", "t"))),
+            ("REPLACE INTO db.t VALUES (1)", Some(("db", "t"))),
+            ("UPDATE db.t SET a=1", Some(("db", "t"))),
+            ("UPDATE db.t AS x SET a=1", Some(("db", "t"))),
+            ("UPDATE db.t x SET a=1", Some(("db", "t"))),
+            ("DELETE FROM db.t WHERE id=1", Some(("db", "t"))),
+            (
+                "DELETE db.t, other.u FROM db.t JOIN other.u ON 1",
+                Some(("db", "t")),
+            ),
+            (
+                "DELETE x FROM other.u x JOIN db.t ON 1",
+                Some(("other", "u")),
+            ),
+            ("TRUNCATE TABLE db.t", Some(("db", "t"))),
+            ("TRUNCATE db.t", Some(("db", "t"))),
+            ("CREATE TABLE IF NOT EXISTS db.t (a INT)", Some(("db", "t"))),
+            ("CREATE INDEX i ON db.t (a)", Some(("db", "t"))),
+            ("DROP TABLE IF EXISTS db.t", Some(("db", "t"))),
+            ("DROP INDEX i ON db.t", Some(("db", "t"))),
+            ("ALTER TABLE db.t RENAME TO other.u", Some(("other", "u"))),
+            ("ALTER TABLE db.t RENAME AS other.u", Some(("other", "u"))),
+            ("ALTER TABLE db.t RENAME COLUMN a TO b", Some(("db", "t"))),
+            ("ALTER TABLE db.t ADD COLUMN a INT", Some(("db", "t"))),
+            ("RENAME TABLE db.t TO other.u", Some(("other", "u"))),
+            ("RENAME TABLE db.t TO other.u", Some(("other", "u"))),
+            ("LOCK TABLES db.t READ", Some(("db", "t"))),
+            ("LOAD DATA INFILE 'x' INTO TABLE db.t", Some(("db", "t"))),
+            (
+                "WITH x AS (SELECT 1) UPDATE db.t SET a=1",
+                Some(("db", "t")),
+            ),
+        ];
+        for (sql, expected) in cases {
+            let actual = target_table(sql);
+            let expected =
+                expected.map(|(schema, table)| (Some(schema.to_string()), table.to_string()));
+            assert_eq!(actual, expected, "{sql}");
+        }
+        for sql in [
+            "INSERT db.t VALUES (1)",
+            "UPDATE db.t",
+            "UPDATE db.t x",
+            "DELETE x",
+            "ALTER db.t ADD a INT",
+            "LOCK db.t READ",
+            "LOAD DATA INFILE 'x'",
+            "SELECT * FROM db.t",
+        ] {
+            assert_eq!(target_table(sql), None, "{sql}");
+        }
+    }
+
+    #[test]
+    fn target_database_covers_verbs_and_modifiers() {
+        assert_eq!(target_database("CREATE DATABASE db").as_deref(), Some("db"));
+        assert_eq!(
+            target_database("DROP SCHEMA IF EXISTS db").as_deref(),
+            Some("db")
+        );
+        assert_eq!(
+            target_database("ALTER DATABASE `db`").as_deref(),
+            Some("db")
+        );
+        assert_eq!(
+            target_database("CREATE DATABASE IF NOT EXISTS db").as_deref(),
+            Some("db")
+        );
+        assert_eq!(target_database("CREATE TABLE t (a INT)"), None);
+        assert_eq!(target_database("SELECT 1"), None);
+        assert_eq!(target_database("CREATE DATABASE 1"), None);
+    }
+
+    #[test]
+    fn tokenizer_and_result_classification_cover_edges() {
+        let tokens = tokenize("SELECT 1.5e-2, 'a; b', \"x\", `y`, # c\n /* z */ (a)");
+        assert!(tokens.iter().any(|token| token.kind == TokenKind::Number));
+        assert!(tokens.iter().any(|token| token.kind == TokenKind::String));
+        assert!(
+            tokens
+                .iter()
+                .any(|token| token.kind == TokenKind::Identifier)
+        );
+        assert!(
+            tokens
+                .iter()
+                .any(|token| token.kind == TokenKind::Symbol('('))
+        );
+        assert!(tokenize("").is_empty());
+
+        assert!(is_result_producing("SELECT 1"));
+        assert!(is_result_producing("WITH x AS (SELECT 1) SELECT * FROM x"));
+        assert!(!is_result_producing(
+            "WITH x AS (SELECT 1) UPDATE t SET a=1"
+        ));
+        assert!(!is_result_producing("INSERT INTO t VALUES (1)"));
+        assert!(!is_result_producing(""));
+        assert_eq!(statement_kind("/* c */"), None);
+        assert!(top_level_keywords("SELECT 1 FROM t").contains(&"SELECT".to_string()));
+    }
 }

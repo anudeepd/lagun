@@ -531,9 +531,13 @@ fn leaves_transaction_open(sql: &str) -> bool {
                 return true;
             }
             // The tokenizer keeps `=0` as separate symbols; raw text is simpler
-            // for the numeric form.
-            let lowered = sql.to_ascii_lowercase();
-            if lowered.contains("autocommit") && lowered.contains("=0") {
+            // for the numeric form, including spaces around the equals sign.
+            let compact = sql
+                .chars()
+                .filter(|character| !character.is_whitespace())
+                .collect::<String>()
+                .to_ascii_lowercase();
+            if compact.contains("autocommit=0") {
                 return true;
             }
         }
@@ -547,5 +551,84 @@ fn format_g(value: f64) -> String {
         rendered.trim_end_matches(".0").to_string()
     } else {
         rendered
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::QueryRequest;
+
+    fn request() -> QueryRequest {
+        serde_json::from_value(serde_json::json!({"sql": "SELECT 1"})).expect("query request")
+    }
+
+    #[test]
+    fn validate_request_covers_execution_tab_and_limit_bounds() {
+        let mut query = request();
+        assert!(validate_request(&query, 100).is_ok());
+
+        for execution_id in ["", "bad id", "x".repeat(129).as_str()] {
+            query.execution_id = Some(execution_id.to_string());
+            assert!(validate_request(&query, 100).is_err(), "{execution_id:?}");
+        }
+        query.execution_id = Some("exec-1.a:b".into());
+        assert!(validate_request(&query, 100).is_ok());
+
+        for tab_id in ["", "x".repeat(129).as_str()] {
+            query.tab_id = Some(tab_id.to_string());
+            assert!(validate_request(&query, 100).is_err(), "{tab_id:?}");
+        }
+        query.tab_id = Some("tab-1".into());
+        assert!(validate_request(&query, 100).is_ok());
+
+        query.limit = Some(0);
+        assert!(validate_request(&query, 100).is_err());
+        query.limit = Some(101);
+        assert!(validate_request(&query, 100).is_err());
+        query.limit = Some(100);
+        assert!(validate_request(&query, 100).is_ok());
+    }
+
+    #[test]
+    fn transaction_guess_covers_begin_start_and_autocommit_forms() {
+        for sql in [
+            "BEGIN",
+            "START TRANSACTION",
+            "SET autocommit=OFF",
+            "SET autocommit = 0",
+            "SET SESSION autocommit = 0",
+        ] {
+            assert!(leaves_transaction_open(sql), "{sql}");
+        }
+        for sql in [
+            "",
+            "SELECT 1",
+            "COMMIT",
+            "SET autocommit=1",
+            "SET GLOBAL autocommit=0",
+            "START SLAVE",
+            "SET @x = 0",
+        ] {
+            assert!(!leaves_transaction_open(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn format_g_trims_only_integral_decimals() {
+        assert_eq!(format_g(1.0), "1");
+        assert_eq!(format_g(1.5), "1.5");
+        assert_eq!(format_g(-0.25), "-0.25");
+    }
+
+    #[test]
+    fn query_error_preserves_request_fields() {
+        let mut request = request();
+        request.execution_id = Some("exec".into());
+        request.limit = Some(10);
+        request.tab_id = Some("tab".into());
+        let result = query_error("boom", &request, QueryTimings::default());
+        assert_eq!(result.error.as_deref(), Some("boom"));
+        assert_eq!(result.execution_id.as_deref(), Some("exec"));
     }
 }

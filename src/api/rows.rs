@@ -664,3 +664,66 @@ fn echo_statements(statements: &[String], total: usize) -> String {
         joined
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn literal_and_coercion_cover_json_types() {
+        assert!(matches!(literal_from_json(&Value::Null), Literal::Null));
+        assert!(matches!(
+            literal_from_json(&json!(true)),
+            Literal::Bool(true)
+        ));
+        assert!(matches!(literal_from_json(&json!(7)), Literal::Number(_)));
+        assert!(matches!(literal_from_json(&json!("x")), Literal::Text(_)));
+        assert!(matches!(
+            literal_from_json(&json!({"x": 1})),
+            Literal::Text(_)
+        ));
+
+        let types = HashMap::from([("blob".to_string(), "blob".to_string())]);
+        assert!(matches!(
+            coerce_binary(&json!("0x6869"), types.get("blob")),
+            Literal::Bytes(_)
+        ));
+        assert!(matches!(
+            coerce_binary(&json!("plain"), types.get("blob")),
+            Literal::Text(_)
+        ));
+        assert!(matches!(
+            coerce_binary(&json!("plain"), None),
+            Literal::Text(_)
+        ));
+    }
+
+    #[test]
+    fn coerce_map_and_where_cover_null_and_values() {
+        let types = HashMap::from([("id".to_string(), "int".to_string())]);
+        let map = json!({"id": 1, "name": null})
+            .as_object()
+            .expect("object")
+            .clone();
+        let coerced = coerce_map(&map, &types);
+        assert!(matches!(coerced.get("id"), Some(Literal::Number(_))));
+        assert!(matches!(coerced.get("name"), Some(Literal::Null)));
+
+        let where_sql = build_where(&coerced).expect("where");
+        assert!(where_sql.0.contains("`id` = 1"), "{where_sql:?}");
+        assert!(where_sql.0.contains("`name` IS NULL"), "{where_sql:?}");
+
+        let invalid = BTreeMap::from([("bad\0column".to_string(), Literal::Text("x".into()))]);
+        assert!(build_where(&invalid).is_err());
+    }
+
+    #[test]
+    fn echo_statements_reports_omitted_count() {
+        assert_eq!(echo_statements(&[], 0), "");
+        assert_eq!(echo_statements(&["SELECT 1".into()], 1), "SELECT 1");
+        let echo = echo_statements(&["SELECT 1".into(), "SELECT 2".into()], 4);
+        assert!(echo.contains("2 more statement(s) omitted"), "{echo}");
+    }
+}

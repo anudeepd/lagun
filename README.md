@@ -236,8 +236,8 @@ cd frontend && npm run dev          # Vite on :5173, proxying /api to :8000
 ### Tests
 
 ```bash
-cargo test                                  # 31 unit tests, no database needed
-cargo test --test integration -- --ignored  # 17 live API tests on real MariaDB
+cargo test                                  # 74 unit tests, no database needed
+cargo test --test integration -- --ignored  # 21 live API tests on real MariaDB
 make e2e                                    # 64 Playwright user journeys
 ```
 

@@ -483,3 +483,119 @@ fn validate_probe(data: &ProbeRequest, max_rows: u64) -> Result<(), ApiError> {
 fn _detail(message: &str) -> Detail {
     json_detail(message)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn create() -> SessionCreate {
+        serde_json::from_value(serde_json::json!({
+            "name": "test",
+            "username": "dev",
+            "password": "dev"
+        }))
+        .expect("session create")
+    }
+
+    fn update() -> SessionUpdate {
+        serde_json::from_value(serde_json::json!({})).expect("session update")
+    }
+
+    #[test]
+    fn create_validation_covers_every_bound() {
+        let mut data = create();
+        assert!(validate_create(&data, 100).is_ok());
+
+        data.name.clear();
+        assert!(validate_create(&data, 100).is_err());
+        data.name = "x".repeat(101);
+        assert!(validate_create(&data, 100).is_err());
+        data.name = "test".into();
+
+        data.username.clear();
+        assert!(validate_create(&data, 100).is_err());
+        data.username = "dev".into();
+
+        for port in [0, 65_536] {
+            data.port = port;
+            assert!(validate_create(&data, 100).is_err());
+        }
+        data.port = 3306;
+
+        data.query_limit = 0;
+        assert!(validate_create(&data, 100).is_err());
+        data.query_limit = 101;
+        assert!(validate_create(&data, 100).is_err());
+        data.query_limit = 100;
+        assert!(validate_create(&data, 100).is_ok());
+    }
+
+    #[test]
+    fn update_validation_covers_optional_fields() {
+        let mut data = update();
+        assert!(validate_update(&data, 100).is_ok());
+
+        data.name = Some(String::new());
+        assert!(validate_update(&data, 100).is_err());
+        data.name = Some("x".repeat(101));
+        assert!(validate_update(&data, 100).is_err());
+        data.name = Some("ok".into());
+
+        data.username = Some(String::new());
+        assert!(validate_update(&data, 100).is_err());
+        data.username = Some("dev".into());
+
+        for port in [0, 65_536] {
+            data.port = Some(port);
+            assert!(validate_update(&data, 100).is_err());
+        }
+        data.port = Some(3306);
+
+        data.query_limit = Some(0);
+        assert!(validate_update(&data, 100).is_err());
+        data.query_limit = Some(101);
+        assert!(validate_update(&data, 100).is_err());
+        data.query_limit = Some(100);
+        assert!(validate_update(&data, 100).is_ok());
+    }
+
+    #[test]
+    fn probe_validation_covers_required_fields() {
+        let mut data: ProbeRequest = serde_json::from_value(serde_json::json!({
+            "username": "dev",
+            "password": "dev"
+        }))
+        .expect("probe");
+        assert!(validate_probe(&data, 100).is_ok());
+        data.username.clear();
+        assert!(validate_probe(&data, 100).is_err());
+        data.username = "dev".into();
+        data.port = 0;
+        assert!(validate_probe(&data, 100).is_err());
+        data.port = 65_536;
+        assert!(validate_probe(&data, 100).is_err());
+    }
+
+    #[test]
+    fn probe_error_shapes_detail() {
+        let error = probe_error(
+            &mysql_async::Error::Server(mysql_async::ServerError {
+                code: 1045,
+                message: "denied".into(),
+                state: "28000".into(),
+            }),
+            true,
+        );
+        assert!(error.contains("1045"), "{error}");
+        assert!(error.contains("denied"), "{error}");
+        let error = probe_error(
+            &mysql_async::Error::Server(mysql_async::ServerError {
+                code: 1045,
+                message: "denied".into(),
+                state: "28000".into(),
+            }),
+            false,
+        );
+        assert_eq!(error, "The server rejected these credentials.");
+    }
+}

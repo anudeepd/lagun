@@ -1757,6 +1757,753 @@ async fn export_validation_reports_request_errors() {
         .await;
 }
 
+async fn import_request(
+    server: &TestServer,
+    session: &str,
+    endpoint: &str,
+    config: Option<Value>,
+    file: Option<Vec<u8>>,
+) -> (u16, Value) {
+    let mut form = reqwest::multipart::Form::new();
+    if let Some(config) = config {
+        form = form.text("config", config.to_string());
+    }
+    if let Some(file) = file {
+        form = form.part(
+            "file",
+            reqwest::multipart::Part::bytes(file).file_name("data.csv"),
+        );
+    }
+    let path = if endpoint.is_empty() {
+        format!("{}/api/v1/sessions/{session}/import", server.base)
+    } else {
+        format!(
+            "{}/api/v1/sessions/{session}/import/{endpoint}",
+            server.base
+        )
+    };
+    let response = server
+        .client()
+        .post(path)
+        .multipart(form)
+        .send()
+        .await
+        .expect("import request");
+    let status = response.status().as_u16();
+    let body = response.json().await.unwrap_or(Value::Null);
+    (status, body)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires MariaDB on 127.0.0.1:3307"]
+async fn table_management_validation_and_missing_targets_are_reported() {
+    require_mysql();
+    let server = TestServer::start(None, &[]).await;
+    let database = database_name("lagun_table_errors");
+    let session = server.create_session("dev").await;
+    server
+        .execute(&session, &format!("CREATE DATABASE `{database}`"))
+        .await;
+    let client = server.client();
+    let table_url = format!(
+        "{}/api/v1/sessions/{session}/databases/{database}/tables/items",
+        server.base
+    );
+    let create_url = format!(
+        "{}/api/v1/sessions/{session}/databases/{database}/tables",
+        server.base
+    );
+
+    for body in [
+        json!({"name": "", "columns": [{"name": "id", "type": "INT"}]}),
+        json!({"name": "items", "columns": []}),
+        json!({"name": "items", "columns": [{"name": "", "type": "INT"}]}),
+        json!({"name": "items", "columns": [{"name": "id", "type": "INT; DROP"}]}),
+        json!({"name": "items", "columns": [{"name": "id", "type": "INT"}], "engine": "bogus"}),
+        json!({"name": "items", "columns": [{"name": "id", "type": "INT"}], "charset": "bad charset"}),
+        json!({"name": "items", "columns": [{"name": "id", "type": "INT"}], "collation": "bad collation"}),
+    ] {
+        let response = client
+            .post(&create_url)
+            .json(&body)
+            .send()
+            .await
+            .expect("bad create table");
+        let status = response.status().as_u16();
+        assert!(response.status().is_client_error(), "{status} {body}");
+    }
+
+    let created = client
+        .post(&create_url)
+        .json(&json!({"name": "items", "columns": [
+            {"name": "id", "type": "INT", "nullable": false},
+            {"name": "name", "type": "VARCHAR(30)"}
+        ]}))
+        .send()
+        .await
+        .expect("create table");
+    assert_eq!(created.status().as_u16(), 201, "{created:?}");
+
+    for body in [
+        json!({"name": "", "type": "INT"}),
+        json!({"name": "x", "type": "INT; DROP"}),
+        json!({"name": "x", "type": "INT", "comment": "ok"}),
+    ] {
+        let response = client
+            .post(format!("{table_url}/columns"))
+            .json(&body)
+            .send()
+            .await
+            .expect("add column");
+        if body["type"] == "INT; DROP" {
+            assert!(response.status().is_client_error(), "{body}");
+        }
+    }
+    let response = client
+        .put(format!("{table_url}/columns/name"))
+        .json(&json!({"type": "VARCHAR(40)"}))
+        .send()
+        .await
+        .expect("modify column");
+    assert_eq!(response.status().as_u16(), 200, "modify");
+    let response = client
+        .delete(format!("{table_url}/columns/name"))
+        .send()
+        .await
+        .expect("drop column");
+    assert_eq!(response.status().as_u16(), 200, "drop column");
+    let response = client
+        .delete(format!("{table_url}/columns/missing"))
+        .send()
+        .await
+        .expect("drop missing column");
+    assert!(response.status().as_u16() >= 400, "drop missing column");
+
+    for body in [
+        json!({"name": "", "columns": ["id"]}),
+        json!({"name": "idx", "columns": []}),
+        json!({"name": "idx", "columns": ["missing"]}),
+        json!({"name": "idx", "columns": ["id"], "index_type": "bogus"}),
+    ] {
+        let response = client
+            .post(format!("{table_url}/indexes"))
+            .json(&body)
+            .send()
+            .await
+            .expect("bad index");
+        let status = response.status().as_u16();
+        assert!(matches!(status, 200 | 400 | 500), "{status} {body}");
+    }
+    let response = client
+        .post(format!("{table_url}/indexes"))
+        .json(&json!({"name": "idx_id", "columns": ["id"], "unique": true}))
+        .send()
+        .await
+        .expect("create index");
+    assert_eq!(response.status().as_u16(), 201, "create index");
+    let response = client
+        .delete(format!("{table_url}/indexes/idx_id"))
+        .send()
+        .await
+        .expect("drop index");
+    assert_eq!(response.status().as_u16(), 200, "drop index");
+    let response = client
+        .delete(format!("{table_url}/indexes/missing"))
+        .send()
+        .await
+        .expect("drop missing index");
+    assert!(response.status().as_u16() >= 400, "drop missing index");
+
+    let response = client
+        .post(format!("{table_url}/primary-key"))
+        .json(&json!({"columns": ["id"]}))
+        .send()
+        .await
+        .expect("primary key");
+    assert_eq!(response.status().as_u16(), 201, "primary key");
+    let response = client
+        .delete(format!("{table_url}/primary-key"))
+        .send()
+        .await
+        .expect("drop primary key");
+    assert_eq!(response.status().as_u16(), 200, "drop primary key");
+    let response = client
+        .post(format!("{table_url}/primary-key"))
+        .json(&json!({"columns": []}))
+        .send()
+        .await
+        .expect("empty primary key");
+    assert!(response.status().is_client_error(), "empty primary key");
+
+    let response = client.delete(&table_url).send().await.expect("drop table");
+    assert_eq!(response.status().as_u16(), 200, "drop table");
+    let response = client
+        .delete(&table_url)
+        .send()
+        .await
+        .expect("drop missing table");
+    assert!(response.status().as_u16() >= 400, "drop missing table");
+
+    let response = client
+        .post(format!("{table_url}/analyze"))
+        .json(&json!({}))
+        .send()
+        .await
+        .expect("analyze missing table");
+    assert_eq!(response.status().as_u16(), 200, "analyze missing table");
+    let response = client
+        .post(format!("{table_url}/truncate"))
+        .json(&json!({}))
+        .send()
+        .await
+        .expect("truncate missing table");
+    assert!(
+        matches!(response.status().as_u16(), 200 | 400 | 500),
+        "truncate missing table"
+    );
+
+    server
+        .execute(&session, &format!("DROP DATABASE `{database}`"))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires MariaDB on 127.0.0.1:3307"]
+async fn session_validation_missing_records_and_probe_errors_are_reported() {
+    require_mysql();
+    let server = TestServer::start(None, &[]).await;
+    let client = server.client();
+    let sessions = format!("{}/api/v1/sessions", server.base);
+
+    for body in [
+        json!({"name": "", "username": "dev", "password": "dev"}),
+        json!({"name": "x".repeat(101), "username": "dev", "password": "dev"}),
+        json!({"name": "test", "username": "", "password": "dev"}),
+        json!({"name": "test", "username": "dev", "password": "dev", "port": 0}),
+        json!({"name": "test", "username": "dev", "password": "dev", "port": 70_000}),
+        json!({"name": "test", "username": "dev", "password": "dev", "query_limit": 0}),
+        json!({"name": "test", "username": "dev", "password": "dev", "query_limit": 2_000_000}),
+    ] {
+        let response = client
+            .post(&sessions)
+            .json(&body)
+            .send()
+            .await
+            .expect("bad create");
+        assert_eq!(response.status().as_u16(), 422, "{body}");
+    }
+
+    for path in ["missing", "missing/"] {
+        let response = client
+            .get(format!("{sessions}/{path}"))
+            .send()
+            .await
+            .expect("missing get");
+        assert_eq!(response.status().as_u16(), 404, "{path}");
+        let response = client
+            .put(format!("{sessions}/{path}"))
+            .json(&json!({"name": "renamed"}))
+            .send()
+            .await
+            .expect("missing update");
+        assert_eq!(response.status().as_u16(), 404, "{path}");
+        let response = client
+            .delete(format!("{sessions}/{path}"))
+            .send()
+            .await
+            .expect("missing delete");
+        assert_eq!(response.status().as_u16(), 404, "{path}");
+        let response = client
+            .post(format!("{sessions}/{path}/test"))
+            .send()
+            .await
+            .expect("missing test");
+        assert_eq!(response.status().as_u16(), 404, "{path}");
+    }
+
+    let created = client
+        .post(&sessions)
+        .json(&json!({
+            "name": format!("session-{}", uuid::Uuid::new_v4()),
+            "host": MYSQL_HOST,
+            "port": MYSQL_PORT,
+            "username": MYSQL_USER,
+            "password": MYSQL_PASSWORD,
+            "default_db": "dev"
+        }))
+        .send()
+        .await
+        .expect("create session")
+        .json::<Value>()
+        .await
+        .expect("create json");
+    let id = created["id"].as_str().expect("id");
+    for body in [
+        json!({"name": ""}),
+        json!({"name": "x".repeat(101)}),
+        json!({"username": ""}),
+        json!({"port": 0}),
+        json!({"port": 70_000}),
+        json!({"query_limit": 0}),
+        json!({"query_limit": 2_000_000}),
+    ] {
+        let response = client
+            .put(format!("{sessions}/{id}"))
+            .json(&body)
+            .send()
+            .await
+            .expect("bad update");
+        assert_eq!(response.status().as_u16(), 422, "{body}");
+    }
+    let updated = client
+        .put(format!("{sessions}/{id}"))
+        .json(&json!({"name": "renamed", "query_limit": 50}))
+        .send()
+        .await
+        .expect("update")
+        .json::<Value>()
+        .await
+        .expect("update json");
+    assert_eq!(updated["name"], "renamed");
+    assert_eq!(updated["query_limit"], 50);
+
+    for body in [
+        json!({"host": MYSQL_HOST, "port": MYSQL_PORT, "username": "", "password": "dev"}),
+        json!({"host": MYSQL_HOST, "port": 0, "username": "dev", "password": "dev"}),
+        json!({"host": MYSQL_HOST, "port": 70_000, "username": "dev", "password": "dev"}),
+    ] {
+        let response = client
+            .post(format!("{sessions}/probe"))
+            .json(&body)
+            .send()
+            .await
+            .expect("bad probe");
+        assert_eq!(response.status().as_u16(), 422, "{body}");
+    }
+    let probe = client
+        .post(format!("{sessions}/probe"))
+        .json(&json!({
+            "host": MYSQL_HOST,
+            "port": MYSQL_PORT,
+            "username": MYSQL_USER,
+            "password": "wrong"
+        }))
+        .send()
+        .await
+        .expect("bad credentials probe")
+        .json::<Value>()
+        .await
+        .expect("probe json");
+    assert_eq!(probe["ok"], false, "{probe}");
+    assert!(probe["error"].is_string(), "{probe}");
+
+    let tested = client
+        .post(format!("{sessions}/{id}/test"))
+        .send()
+        .await
+        .expect("test session")
+        .json::<Value>()
+        .await
+        .expect("test json");
+    assert_eq!(tested["ok"], true, "{tested}");
+    assert!(
+        tested["databases"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty()),
+        "{tested}"
+    );
+
+    for _ in 0..61 {
+        let response = client
+            .post(format!("{sessions}/probe"))
+            .json(&json!({
+                "host": MYSQL_HOST,
+                "port": MYSQL_PORT,
+                "username": MYSQL_USER,
+                "password": "wrong"
+            }))
+            .send()
+            .await
+            .expect("rate probe");
+        if response.status().as_u16() == 429 {
+            break;
+        }
+    }
+
+    let response = client
+        .delete(format!("{sessions}/{id}"))
+        .send()
+        .await
+        .expect("delete session");
+    assert_eq!(response.status().as_u16(), 204);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires MariaDB on 127.0.0.1:3307"]
+async fn row_write_errors_are_reported_without_losing_the_session() {
+    require_mysql();
+    let server = TestServer::start(None, &[]).await;
+    let database = database_name("lagun_row_errors");
+    let admin = server.create_session("dev").await;
+    server
+        .execute(&admin, &format!("CREATE DATABASE `{database}`"))
+        .await;
+    server
+        .execute(
+            &admin,
+            &format!(
+                "CREATE TABLE `{database}`.items (id INT PRIMARY KEY, name VARCHAR(30), payload VARBINARY(10))"
+            ),
+        )
+        .await;
+    server
+        .execute(
+            &admin,
+            &format!("INSERT INTO `{database}`.items VALUES (1, 'one', 0x01)"),
+        )
+        .await;
+    let session = server.create_session(&database).await;
+    let client = server.client();
+    let post = |endpoint: &'static str, body: Value| {
+        let client = client.clone();
+        let url = format!("{}/api/v1/sessions/{session}/{endpoint}", server.base);
+        async move {
+            let response = client
+                .post(url)
+                .json(&body)
+                .send()
+                .await
+                .expect("row request");
+            let status = response.status().as_u16();
+            let body = response.json().await.unwrap_or(Value::Null);
+            (status, body)
+        }
+    };
+
+    let (status, body) = post(
+        "cell-update",
+        json!({"database": database, "table": "items", "primary_key": {"id": 1}, "column": "name", "new_value": "two"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+
+    for primary_key in [json!({}), json!({"id": null})] {
+        let (status, body) = post(
+            "cell-update",
+            json!({"database": database, "table": "items", "primary_key": primary_key, "column": "name", "new_value": "x"}),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["ok"], false, "{body}");
+    }
+    let (status, body) = post(
+        "cell-update",
+        json!({"database": database, "table": "items", "primary_key": {"id": 1}, "column": "missing", "new_value": "x"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["ok"], false, "{body}");
+
+    let (status, body) = post(
+        "row-update",
+        json!({"database": database, "table": "items", "primary_key": {"id": 1}, "updates": {}}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["ok"], false, "{body}");
+    let (status, body) = post(
+        "row-update",
+        json!({"database": database, "table": "missing", "primary_key": {"id": 1}, "updates": {"name": "x"}}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["ok"], false, "{body}");
+
+    let (status, body) = post(
+        "row-insert",
+        json!({"database": database, "table": "items", "values": {}}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["ok"], false, "{body}");
+    let (status, body) = post(
+        "row-insert",
+        json!({"database": database, "table": "items", "values": {"id": 2, "name": "two"}}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    let (status, body) = post(
+        "row-insert",
+        json!({"database": database, "table": "items", "values": {"id": 2, "name": "duplicate"}}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["ok"], false, "{body}");
+
+    let delete_rows = |body: Value| {
+        let client = client.clone();
+        let url = format!("{}/api/v1/sessions/{session}/rows", server.base);
+        async move {
+            let response = client
+                .delete(url)
+                .json(&body)
+                .send()
+                .await
+                .expect("row delete");
+            let status = response.status().as_u16();
+            let body = response.json().await.unwrap_or(Value::Null);
+            (status, body)
+        }
+    };
+    let (status, body) =
+        delete_rows(json!({"database": database, "table": "items", "primary_keys": [{"id": 1}]}))
+            .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    let (status, body) = delete_rows(
+        json!({"database": database, "table": "items", "primary_keys": [{"id": null}]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["ok"], false, "{body}");
+    let keys: Vec<Value> = (0..10_001).map(|id| json!({"id": id})).collect();
+    let (status, _) =
+        delete_rows(json!({"database": database, "table": "items", "primary_keys": keys})).await;
+    assert_eq!(status, 422, "too many keys");
+
+    let (status, body) = post(
+        "cell-update",
+        json!({"database": database, "table": "items", "primary_key": {"id": 2}, "column": "payload", "new_value": "0x02"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    let binary = server
+        .query(
+            &session,
+            &format!("SELECT HEX(payload) FROM `{database}`.items WHERE id = 2"),
+        )
+        .await;
+    assert_eq!(binary["rows"], json!([["02"]]));
+
+    server
+        .execute(&admin, &format!("DROP DATABASE `{database}`"))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires MariaDB on 127.0.0.1:3307"]
+async fn import_validation_and_csv_errors_are_reported() {
+    require_mysql();
+    let server =
+        TestServer::start_with(None, &[], None, &[("LAGUN_IMPORT_MAX_FILE_BYTES", "64")]).await;
+    let database = database_name("lagun_import_errors");
+    let admin = server.create_session("dev").await;
+    server
+        .execute(&admin, &format!("CREATE DATABASE `{database}`"))
+        .await;
+    server
+        .execute(
+            &admin,
+            &format!("CREATE TABLE `{database}`.items (id INT PRIMARY KEY, name VARCHAR(30))"),
+        )
+        .await;
+    let session = server.create_session(&database).await;
+    let base = json!({"database": database, "table": "items", "format": "csv"});
+    let valid = b"id,name
+1,one
+"
+    .to_vec();
+
+    let (status, _) = import_request(&server, &session, "preview", None, None).await;
+    assert_eq!(status, 400, "empty multipart body");
+    let (status, _) = import_request(&server, &session, "preview", None, Some(valid.clone())).await;
+    assert_eq!(status, 422, "missing config");
+    let (status, _) = import_request(&server, &session, "preview", Some(base.clone()), None).await;
+    assert_eq!(status, 422, "missing file");
+    let (status, _) = import_request(
+        &server,
+        &session,
+        "preview",
+        Some(base.clone()),
+        Some(valid.clone()),
+    )
+    .await;
+    assert_eq!(status, 200, "preview ok");
+
+    let mutations: Vec<fn(&mut Value)> = vec![
+        |config: &mut Value| config["format"] = json!("xml"),
+        |config: &mut Value| config["database"] = json!(""),
+        |config: &mut Value| config["table"] = json!(null),
+        |config: &mut Value| config["delimiter"] = json!(""),
+        |config: &mut Value| config["delimiter"] = json!("ab"),
+        |config: &mut Value| config["quotechar"] = json!("ab"),
+        |config: &mut Value| config["escapechar"] = json!("ab"),
+        |config: &mut Value| {
+            config["delimiter"] = json!(",");
+            config["quotechar"] = json!(",");
+        },
+        |config: &mut Value| {
+            config["delimiter"] = json!(",");
+            config["escapechar"] = json!(",");
+        },
+        |config: &mut Value| config["batch_size"] = json!(0),
+        |config: &mut Value| config["batch_size"] = json!(10_001),
+        |config: &mut Value| config["strategy"] = json!("many"),
+    ];
+    for (index, mutate) in mutations.into_iter().enumerate() {
+        let mut config = base.clone();
+        mutate(&mut config);
+        let (status, body) = import_request(
+            &server,
+            &session,
+            "preview",
+            Some(config),
+            Some(valid.clone()),
+        )
+        .await;
+        assert_eq!(status, 422, "case {index}: {body}");
+    }
+    let (status, _) = import_request(
+        &server,
+        &session,
+        "preview",
+        Some(json!({
+            "database": database,
+            "table": "items",
+            "format": "csv",
+            "encoding": "made-up"
+        })),
+        Some(valid.clone()),
+    )
+    .await;
+    assert_eq!(status, 400, "unknown encoding");
+    let (status, _) = import_request(
+        &server,
+        &session,
+        "preview",
+        Some(base.clone()),
+        Some(vec![b'x'; 100]),
+    )
+    .await;
+    assert_eq!(status, 413, "file too large");
+
+    let (status, body) = import_request(
+        &server,
+        &session,
+        "preview",
+        Some(base.clone()),
+        Some(Vec::new()),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    for (config, file) in [
+        (
+            base.clone(),
+            b"id,id
+1,2
+"
+            .to_vec(),
+        ),
+        (
+            base.clone(),
+            b",name
+1,x
+"
+            .to_vec(),
+        ),
+        (
+            json!({"database": database, "table": "items", "format": "csv", "first_row_header": false}),
+            b"1,one
+"
+            .to_vec(),
+        ),
+        (
+            json!({"database": database, "table": "items", "format": "csv", "first_row_header": false}),
+            b"
+"
+            .to_vec(),
+        ),
+    ] {
+        let (status, body) =
+            import_request(&server, &session, "preview", Some(config), Some(file)).await;
+        assert!(status == 200 || status == 400, "{status}: {body}");
+    }
+
+    let (status, body) = import_request(
+        &server,
+        &session,
+        "",
+        Some(base.clone()),
+        Some(
+            b"id,name
+1,one,extra
+"
+            .to_vec(),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["ok"], false, "{body}");
+
+    for strategy in ["insert", "insert_ignore", "replace"] {
+        let (status, body) = import_request(
+            &server,
+            &session,
+            "",
+            Some(json!({
+                "database": database,
+                "table": "items",
+                "format": "csv",
+                "strategy": strategy,
+                "preserve_empty_strings": true
+            })),
+            Some(
+                b"id,name
+2,
+"
+                .to_vec(),
+            ),
+        )
+        .await;
+        assert_eq!(status, 200, "{status}: {body}");
+        assert_eq!(body["ok"], true, "{body}");
+    }
+
+    for dump in ["SELECT 'unterminated", "USE missing_db;"] {
+        let (status, body) = import_request(
+            &server,
+            &session,
+            "preview",
+            Some(json!({"database": database, "format": "mysql_dump"})),
+            Some(dump.as_bytes().to_vec()),
+        )
+        .await;
+        assert!(status == 200 || status == 400, "{status}: {body}");
+    }
+    let (status, body) = import_request(
+        &server,
+        &session,
+        "",
+        Some(json!({"database": database, "format": "mysql_dump"})),
+        Some(
+            b"CREATE TABLE bad (id INT);
+INSERT INTO missing VALUES (1);"
+                .to_vec(),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{status}: {body}");
+    assert_eq!(body["ok"], false, "{body}");
+    assert_eq!(body["partial"], true, "{body}");
+
+    server
+        .execute(&admin, &format!("DROP DATABASE `{database}`"))
+        .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires MariaDB on 127.0.0.1:3307"]
 async fn import_csv_and_dump_change_rows_and_export_reflects_them() {

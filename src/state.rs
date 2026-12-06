@@ -203,3 +203,94 @@ pub fn is_default_database_in_scope(
         (Some(database), Some(scope)) => database.is_empty() || scope.contains(database),
     }
 }
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    fn session(
+        selected: &[&str],
+        managed: &[&str],
+        is_managed: bool,
+    ) -> crate::models::SessionRead {
+        crate::models::SessionRead {
+            id: "s".into(),
+            name: "s".into(),
+            host: "localhost".into(),
+            port: 3306,
+            username: "dev".into(),
+            default_db: Some("app".into()),
+            query_limit: 100,
+            ssl_enabled: false,
+            selected_databases: selected.iter().map(|value| value.to_string()).collect(),
+            managed_selected_databases: managed.iter().map(|value| value.to_string()).collect(),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            managed: is_managed,
+            is_default: false,
+        }
+    }
+
+    #[test]
+    fn effective_scope_covers_unmanaged_managed_and_intersections() {
+        assert_eq!(effective_scope(&session(&[], &[], false)), None);
+        assert_eq!(
+            effective_scope(&session(&["app"], &[], false)),
+            Some(["app".to_string()].into_iter().collect())
+        );
+        assert_eq!(
+            effective_scope(&session(&[], &["app", "other"], true)),
+            Some(
+                ["app".to_string(), "other".to_string()]
+                    .into_iter()
+                    .collect()
+            )
+        );
+        assert_eq!(
+            effective_scope(&session(&["app", "outside"], &["app"], true)),
+            Some(["app".to_string()].into_iter().collect())
+        );
+        assert_eq!(
+            effective_scope(&session(&["app"], &[], true)),
+            Some(["app".to_string()].into_iter().collect())
+        );
+    }
+
+    #[test]
+    fn outside_ceiling_and_require_scope_cover_managed_rules() {
+        assert!(outside_ceiling(&session(&[], &["app"], false), &["other".into()]).is_empty());
+        assert_eq!(
+            outside_ceiling(
+                &session(&[], &["app"], true),
+                &["app".into(), "other".into()]
+            ),
+            vec!["other".to_string()]
+        );
+        assert!(require_db_scope(&session(&[], &[], false), None).is_ok());
+        assert!(require_db_scope(&session(&[], &[], false), Some("")).is_ok());
+        assert!(require_db_scope(&session(&[], &[], false), Some("app")).is_ok());
+        assert!(require_db_scope(&session(&["app"], &[], false), Some("app")).is_ok());
+        assert!(require_db_scope(&session(&["app"], &[], false), Some("other")).is_err());
+    }
+
+    #[test]
+    fn filters_and_default_database_checks() {
+        let all = session(&[], &[], false);
+        assert_eq!(
+            filter_databases(&all, vec!["app".into(), "other".into()]),
+            vec!["app".to_string(), "other".to_string()]
+        );
+        let scoped = session(&["app"], &[], false);
+        assert_eq!(
+            filter_databases(&scoped, vec!["app".into(), "other".into()]),
+            vec!["app".to_string()]
+        );
+        assert!(is_default_database_in_scope(&all, None));
+        assert!(is_default_database_in_scope(&all, Some("app")));
+        assert!(!is_default_database_in_scope(&all, Some("")));
+        assert!(is_default_database_in_scope(&scoped, None));
+        assert!(is_default_database_in_scope(&scoped, Some("app")));
+        assert!(is_default_database_in_scope(&scoped, Some("")));
+        assert!(!is_default_database_in_scope(&scoped, Some("other")));
+    }
+}

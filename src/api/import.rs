@@ -740,6 +740,7 @@ async fn import_dump(
     })
 }
 
+#[derive(Debug)]
 enum ImportFailure {
     Timeout(String),
     Other(String),
@@ -956,5 +957,152 @@ fn remaining(deadline: Instant, total: Duration) -> Duration {
         Duration::from_millis(100)
     } else {
         left.min(total)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::io::Read;
+
+    use super::*;
+
+    fn csv_reader_from(data: &str) -> csv::Reader<Box<dyn Read + Send>> {
+        csv::ReaderBuilder::new()
+            .has_headers(false)
+            .flexible(true)
+            .from_reader(Box::new(std::io::Cursor::new(data.as_bytes().to_vec())))
+    }
+
+    #[test]
+    fn bound_cell_truncates_only_long_values() {
+        assert_eq!(bound_cell("short"), "short");
+        let exact = "x".repeat(PREVIEW_CELL_CHARS);
+        assert_eq!(bound_cell(&exact), exact);
+        let long = "y".repeat(PREVIEW_CELL_CHARS + 1);
+        let bounded = bound_cell(&long);
+        assert!(bounded.ends_with('…'));
+        assert_eq!(bounded.chars().count(), PREVIEW_CELL_CHARS + 1);
+    }
+
+    #[test]
+    fn validate_columns_rejects_empty_and_duplicate_names() {
+        assert!(validate_columns(&[]).is_err());
+        assert!(validate_columns(&["".into()]).is_err());
+        assert!(validate_columns(&["id".into(), "id".into()]).is_err());
+        assert!(validate_columns(&["id".into(), "name".into()]).is_ok());
+    }
+
+    #[test]
+    fn read_record_and_batches_cover_eof_pending_and_limits() {
+        let mut empty = csv_reader_from("");
+        assert!(read_record(&mut empty).expect("empty record").is_none());
+
+        let mut reader = csv_reader_from("a,b\n1,2\n3,4\n");
+        let first = read_record(&mut reader).expect("first").expect("row");
+        assert_eq!(first, ["a", "b"]);
+        let (batch, pending, eof) = read_batch(&mut reader, Some(first), 1, 1024).expect("batch 1");
+        assert_eq!(batch, vec![vec!["a".to_string(), "b".to_string()]]);
+        assert!(pending.is_none());
+        assert!(!eof);
+        let (batch, pending, eof) = read_batch(&mut reader, pending, 1, 1024).expect("batch 2");
+        assert_eq!(batch, vec![vec!["1".to_string(), "2".to_string()]]);
+        assert!(pending.is_none());
+        assert!(!eof);
+        let (batch, pending, eof) = read_batch(&mut reader, pending, 10, 1024).expect("batch 3");
+        assert_eq!(batch, vec![vec!["3".to_string(), "4".to_string()]]);
+        assert!(pending.is_none());
+        assert!(eof);
+
+        let mut tiny = csv_reader_from("long,row\n");
+        let error = read_batch(&mut tiny, None, 10, 2).expect_err("row limit");
+        assert!(matches!(error, ImportFailure::Other(_)));
+
+        let mut split = csv_reader_from("aa,bb\ncc,dd\n");
+        let first = read_record(&mut split).expect("row").expect("some");
+        let (batch, pending, eof) = read_batch(&mut split, Some(first), 10, 10).expect("split");
+        assert_eq!(batch.len(), 1);
+        assert!(pending.is_some());
+        assert!(!eof);
+
+        let (batch, pending, eof) = read_batch(&mut csv_reader_from(""), None, 10, 8).expect("eof");
+        assert!(batch.is_empty());
+        assert!(pending.is_none());
+        assert!(eof);
+    }
+
+    #[test]
+    fn dump_scope_handles_use_dynamic_sql_and_tables() {
+        let mut current = "app".to_string();
+        assert!(check_dump_scope("USE reporting", &mut current, None).is_none());
+        assert_eq!(current, "reporting");
+
+        let scope: HashSet<String> = ["app".to_string()].into_iter().collect();
+        for sql in [
+            "PREPARE q FROM 'SELECT 1'",
+            "EXECUTE q",
+            "DEALLOCATE PREPARE q",
+            "CALL app.refresh()",
+        ] {
+            let error = check_dump_scope(sql, &mut current, Some(&scope)).expect("dynamic");
+            assert!(error.contains("dynamic SQL"), "{sql}: {error}");
+        }
+
+        let error = check_dump_scope("USE other", &mut current, Some(&scope)).expect("scope use");
+        assert!(error.contains("other"), "{error}");
+        assert!(check_dump_scope("USE app", &mut current, Some(&scope)).is_none());
+
+        let error =
+            check_dump_scope("CREATE DATABASE other", &mut current, Some(&scope)).expect("db");
+        assert!(error.contains("other"), "{error}");
+        assert!(check_dump_scope("CREATE DATABASE app", &mut current, Some(&scope)).is_none());
+        let error = check_dump_scope("INSERT INTO other.t VALUES (1)", &mut current, Some(&scope))
+            .expect("schema");
+        assert!(error.contains("other"), "{error}");
+        assert!(
+            check_dump_scope("INSERT INTO app.t VALUES (1)", &mut current, Some(&scope)).is_none()
+        );
+
+        current = "other".to_string();
+        let error = check_dump_scope("INSERT INTO t VALUES (1)", &mut current, Some(&scope))
+            .expect("current");
+        assert!(error.contains("dynamic SQL"), "{error}");
+
+        let error =
+            check_dump_scope("SELECT * FROM other.t", &mut current, Some(&scope)).expect("select");
+        assert!(error.contains("other"), "{error}");
+        assert!(
+            check_dump_scope(
+                "SELECT * FROM information_schema.tables",
+                &mut current,
+                Some(&scope),
+            )
+            .is_none()
+        );
+        assert!(check_dump_scope("SET NAMES utf8mb4", &mut current, Some(&scope)).is_none());
+    }
+
+    #[test]
+    fn statement_use_and_preview_cover_identifier_shapes() {
+        assert_eq!(statement_kind_use("USE app"), Some("app".to_string()));
+        assert_eq!(statement_kind_use("use `app`"), Some("app".to_string()));
+        assert_eq!(statement_kind_use("USE"), None);
+        assert_eq!(statement_kind_use("SELECT 1"), None);
+        assert_eq!(statement_kind_use("USE 'app'"), None);
+
+        assert_eq!(statement_preview("SELECT   1"), "SELECT 1");
+        let long = "word ".repeat(200);
+        assert!(statement_preview(&long).chars().count() <= 500 + 1);
+    }
+
+    #[test]
+    fn quote_and_literal_cover_escaping() {
+        assert_eq!(quote("items").expect("quote"), "`items`");
+        assert!(quote("").is_err());
+        assert_eq!(quote("bad`name").expect("escape backtick"), "`bad``name`");
+        assert_eq!(literal("plain"), "'plain'");
+        assert_eq!(literal("O'Brien"), "'O''Brien'");
+        assert_eq!(literal("line\nbreak"), "'line\nbreak'");
+        assert!(literal("back\\slash").starts_with("CONVERT(0x"));
     }
 }

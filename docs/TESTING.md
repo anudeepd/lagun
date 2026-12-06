@@ -8,8 +8,8 @@ in a browser and then read the same database through the API or the grid.
 
 | Command | Tests | What it proves |
 | --- | ---: | --- |
-| `cargo test` | 31 | Pure logic: SQL splitting, token analysis, AST fallback behavior, value formatting, Fernet/PBKDF2 compatibility, key sharing, config parsing. |
-| `cargo test --test integration -- --ignored` | 17 | Real server process plus MariaDB: API effects are read back from the database. |
+| `cargo test` | 74 | Pure logic: SQL splitting, token analysis, AST fallback behavior, value formatting, Fernet/PBKDF2 compatibility, key sharing, config parsing. |
+| `cargo test --test integration -- --ignored` | 21 | Real server process plus MariaDB: API effects are read back from the database. |
 | `make e2e` | 64 | Real browser journeys against the release binary and a private MariaDB. |
 
 `make e2e` starts its own MariaDB on port 3308 from `scripts/e2e-mysql.sh` so
@@ -78,7 +78,7 @@ The script runs nightly branch instrumentation for unit and integration tests,
 then starts an instrumented release server for the Playwright suite. It writes
 `coverage/rust-summary.txt` and `coverage/rust.lcov`. It needs the nightly
 toolchain, `cargo-llvm-cov`, MariaDB, and installed frontend/e2e dependencies.
-The current combined run is 65.68% lines, 51.72% branches, and 65.98% functions.
+The current combined run is 71.78% lines, 65.99% branches, and 70.14% functions.
 
 ## Running the full check
 
