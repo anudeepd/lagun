@@ -76,6 +76,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Clean test output.** Playwright 1.65 removes Node 26's ESM-loader deprecation, browser data is current, and the Modal portal-root test no longer escapes as an uncaught jsdom error.
+
 - **IME-safe keyboard actions.** Search, find, rename, retention, and connection backup fields now ignore the Enter key that confirms an IME composition, so CJK text is not submitted or saved prematurely.
 
 - **Accessible custom overlays and tables.** Open modals make the page behind them inert, modal titles use the correct heading level, custom-select errors are linked to their controls, decorative logos are hidden from assistive tech, and data tables expose captions and column-header scopes. The app and login page also declare their dark color scheme before styles load.

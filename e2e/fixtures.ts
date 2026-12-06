@@ -103,7 +103,7 @@ export async function openProductsDataView(page: Page) {
   await page.goto('/')
 
   await page.locator('span.text-xs.truncate', { hasText: 'E2E Test Session' }).click()
-  await page.getByText('e2e_test', { exact: true }).click()
+  await page.getByRole('button', { name: 'e2e_test', exact: true }).click()
   await page.getByRole('button', { name: 'products', exact: true }).click()
   await page.getByRole('button', { name: 'Data', exact: true }).click()
   await expect(dataGridRows(page).first()).toBeVisible({ timeout: 10_000 })
