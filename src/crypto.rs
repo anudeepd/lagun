@@ -299,6 +299,7 @@ pub fn decode_salt(encoded: &str) -> Result<Vec<u8>, CryptoError> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 

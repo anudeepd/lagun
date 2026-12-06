@@ -205,6 +205,7 @@ pub fn is_default_database_in_scope(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod scope_tests {
     use super::*;
 

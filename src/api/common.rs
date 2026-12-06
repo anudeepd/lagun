@@ -109,6 +109,7 @@ pub fn quote_ident(name: &str) -> Result<String, ApiError> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use serde_json::json;

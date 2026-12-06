@@ -122,6 +122,7 @@ pub fn epoch_seconds() -> i64 {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 

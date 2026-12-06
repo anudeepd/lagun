@@ -1,5 +1,8 @@
 //! Lagun server library. The binary in `main.rs` only wires the process up.
 
+#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
+#![allow(unused_features)]
+
 pub mod api;
 pub mod audit;
 pub mod auth;

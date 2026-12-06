@@ -1017,6 +1017,7 @@ pub fn read_connections_file(path: &Path) -> Result<Vec<serde_yaml::Value>, Stri
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::time::Duration;
 

@@ -76,6 +76,7 @@ impl Visitor for SchemaVisitor {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 

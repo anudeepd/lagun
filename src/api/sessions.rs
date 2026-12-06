@@ -466,6 +466,7 @@ fn validate_probe(data: &ProbeRequest, max_rows: u64) -> Result<(), ApiError> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 

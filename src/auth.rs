@@ -435,6 +435,7 @@ pub fn valid_username(value: &str) -> bool {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod policy_tests {
     use super::*;
 
@@ -510,6 +511,7 @@ mod policy_tests {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::net::IpAddr;
 

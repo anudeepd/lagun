@@ -437,6 +437,7 @@ fn parse_optional_range(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 

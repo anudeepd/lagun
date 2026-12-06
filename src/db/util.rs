@@ -177,6 +177,7 @@ fn escape_string(value: &str) -> Result<String, ValueError> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 

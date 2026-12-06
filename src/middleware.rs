@@ -323,6 +323,7 @@ pub fn round2(value: f64) -> f64 {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use tower::util::ServiceExt;

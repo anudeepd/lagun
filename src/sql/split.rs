@@ -313,6 +313,7 @@ impl<R: std::io::Read> ByteSource<R> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 

@@ -131,6 +131,7 @@ fn parse_int(value: Option<&serde_yaml::Value>, default: i64) -> Result<i64, ()>
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use std::ffi::OsString;

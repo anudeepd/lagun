@@ -788,6 +788,7 @@ pub fn is_exempt_schema(schema: &str) -> bool {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 

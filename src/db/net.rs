@@ -60,6 +60,7 @@ pub fn filter_system_databases(databases: impl IntoIterator<Item = String>) -> V
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use crate::config::CryptoConfig;
