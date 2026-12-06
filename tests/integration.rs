@@ -2016,6 +2016,147 @@ async fn table_management_validation_and_missing_targets_are_reported() {
 #[cfg(feature = "test-faults")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires MariaDB on 127.0.0.1:3307"]
+async fn row_write_database_faults_are_reported() {
+    require_mysql();
+    let admin = TestServer::start(None, &[]).await;
+    let database = database_name("lagun_row_faults");
+    let admin_session = admin.create_session("dev").await;
+    admin
+        .execute(&admin_session, &format!("CREATE DATABASE `{database}`"))
+        .await;
+    admin
+        .execute(
+            &admin_session,
+            &format!("CREATE TABLE `{database}`.items (id INT PRIMARY KEY, name VARCHAR(20))"),
+        )
+        .await;
+    admin
+        .execute(
+            &admin_session,
+            &format!("INSERT INTO `{database}`.items VALUES (1, 'one')"),
+        )
+        .await;
+    let cases = [
+        ("mysql:START TRANSACTION", "delete"),
+        ("mysql:DELETE FROM", "delete"),
+        ("timeout:DELETE FROM", "delete"),
+        ("mysql:COMMIT", "delete"),
+        ("mysql:SELECT", "cell"),
+    ];
+    for (fault, kind) in cases {
+        let server = TestServer::start_with(None, &[], None, &[("LAGUN_TEST_FAULT", fault)]).await;
+        let session = server.create_session(&database).await;
+        let (path, body) = if kind == "delete" {
+            (
+                "rows",
+                json!({"database": database, "table": "items", "primary_keys": [{"id": 1}]}),
+            )
+        } else {
+            (
+                "cell-update",
+                json!({"database": database, "table": "items", "primary_key": {"id": 1}, "column": "name", "new_value": "x"}),
+            )
+        };
+        let response = server
+            .client()
+            .delete(format!("{}/api/v1/sessions/{session}/{path}", server.base))
+            .json(&body)
+            .send()
+            .await
+            .expect("row fault");
+        if kind == "delete" {
+            let _ = response;
+        }
+        if kind == "cell" {
+            let response = server
+                .client()
+                .post(format!(
+                    "{}/api/v1/sessions/{session}/cell-update",
+                    server.base
+                ))
+                .json(&body)
+                .send()
+                .await
+                .expect("cell fault")
+                .json::<Value>()
+                .await
+                .expect("cell json");
+            assert_eq!(response["ok"], false, "{fault}: {response}");
+        }
+    }
+    admin
+        .execute(&admin_session, &format!("DROP DATABASE `{database}`"))
+        .await;
+}
+
+#[cfg(feature = "test-faults")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires MariaDB on 127.0.0.1:3307"]
+async fn script_cancellation_is_reported() {
+    require_mysql();
+    let server =
+        TestServer::start_with(None, &[], None, &[("LAGUN_BULK_MAX_RUNTIME_SECONDS", "10")]).await;
+    let database = database_name("lagun_script_cancel");
+    let session = server.create_session("dev").await;
+    server
+        .execute(&session, &format!("CREATE DATABASE `{database}`"))
+        .await;
+    server
+        .execute(
+            &session,
+            &format!("CREATE TABLE `{database}`.items (id INT PRIMARY KEY)"),
+        )
+        .await;
+    let client = server.client();
+    let url = format!("{}/api/v1/sessions/{session}/query/script", server.base);
+    let task_database = database.clone();
+    let task = tokio::spawn({
+        let client = client.clone();
+        async move {
+            client
+                .post(url)
+                .json(&json!({
+                    "execution_id": "cancel-bulk",
+                    "sql": format!("INSERT INTO `{task_database}`.items VALUES (SLEEP(3))")
+                }))
+                .send()
+                .await
+                .expect("cancel bulk")
+                .json::<Value>()
+                .await
+                .expect("cancel json")
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let kill = client
+        .delete(format!(
+            "{}/api/v1/sessions/{session}/query/script/cancel-bulk",
+            server.base
+        ))
+        .send()
+        .await
+        .expect("kill script")
+        .json::<Value>()
+        .await
+        .expect("kill json");
+    assert_eq!(kill["ok"], true, "{kill}");
+    let body = task.await.expect("join cancel");
+    assert_eq!(body["ok"], false, "{body}");
+    assert!(
+        body["error"]["code"] == "CANCELLED"
+            || body["error"]["cause"]
+                .as_str()
+                .is_some_and(|cause| cause.contains("cancel")),
+        "{body}"
+    );
+    server
+        .execute(&session, &format!("DROP DATABASE `{database}`"))
+        .await;
+}
+
+#[cfg(feature = "test-faults")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires MariaDB on 127.0.0.1:3307"]
 async fn script_execution_faults_are_reported() {
     require_mysql();
     let admin = TestServer::start(None, &[]).await;

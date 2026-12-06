@@ -503,4 +503,19 @@ mod tests {
         assert_eq!(statements.len(), 1);
         assert_eq!(statements[0].len(), large.len() - 1);
     }
+    #[test]
+    fn double_dash_edges_follow_mysql_rules() {
+        assert_eq!(
+            split_sql_script("SELECT 1--", 1000).unwrap(),
+            vec!["SELECT 1--"]
+        );
+        assert_eq!(
+            split_sql_script("SELECT 1--x", 1000).unwrap(),
+            vec!["SELECT 1--x"]
+        );
+        assert_eq!(
+            split_sql_script("SELECT 1 -- x;\nSELECT 2", 1000).unwrap(),
+            vec!["SELECT 1 -- x", "SELECT 2"]
+        );
+    }
 }

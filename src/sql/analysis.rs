@@ -284,8 +284,7 @@ pub fn unwrap_executable_comments(sql: &str) -> String {
         }
         index += 1;
     }
-    String::from_utf8(output)
-        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
+    String::from_utf8_lossy(&output).into_owned()
 }
 
 fn skip_quoted(bytes: &[u8], mut index: usize, quote: u8) -> usize {
@@ -1324,5 +1323,16 @@ mod tests {
             "WITH x AS (SELECT 1) REPLACE INTO t VALUES (1)"
         ));
         assert!(!is_result_producing("WITH x AS (SELECT 1) MERGE INTO t"));
+    }
+    #[test]
+    fn executable_comment_and_double_dash_edges_are_covered() {
+        let unwrapped = unwrap_executable_comments("/*!50000 SELECT 1 */");
+        assert!(unwrapped.contains("SELECT 1"), "{unwrapped}");
+        assert!(!unwrapped.contains("/*!"), "{unwrapped}");
+        assert!(!tokenize("SELECT 1--2").is_empty());
+        assert_eq!(
+            target_table("DELETE @x FROM db.t"),
+            Some((Some("db".to_string()), "t".to_string()))
+        );
     }
 }

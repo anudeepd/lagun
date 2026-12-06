@@ -356,10 +356,18 @@ pub async fn execute_script(
                 failed_preview = Some(preview_statement(statement));
                 let message = error.to_string();
                 let is_timeout = matches!(error, ExecFailure::Timeout);
+                let cancelled = active.is_cancelled();
                 timed_out = is_timeout;
                 let is_lock = message.contains("1205")
                     || message.to_lowercase().contains("lock wait timeout");
-                failure = Some(if is_timeout {
+                failure = Some(if cancelled {
+                    script_error(
+                        "CANCELLED",
+                        "Large write script was cancelled.",
+                        "The execution was cancelled while it was running.",
+                        "Run it again.",
+                    )
+                } else if is_timeout {
                     script_error(
                         "MAX_RUNTIME_EXCEEDED",
                         "Large write script exceeded the max runtime and was rolled back.",

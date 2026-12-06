@@ -415,7 +415,12 @@ impl Store {
         .await?;
         self.get_session(&id, owner)
             .await?
-            .ok_or_else(|| StoreError::Other("session vanished after insert".to_string()))
+            .map(Ok)
+            .unwrap_or_else(|| {
+                Err(StoreError::Other(
+                    "session vanished after insert".to_string(),
+                ))
+            })
     }
 
     pub async fn update_session(

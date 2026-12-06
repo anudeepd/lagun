@@ -155,14 +155,10 @@ fn parse_trusted_proxies() -> Result<Vec<IpNet>, ConfigError> {
         })
         .unwrap_or_default();
     if entries.iter().all(String::is_empty) {
-        return LOOPBACKS
+        return Ok(LOOPBACKS
             .iter()
-            .map(|entry| {
-                entry.parse::<IpNet>().map_err(|error| {
-                    ConfigError::new(format!("invalid built-in proxy CIDR: {error}"))
-                })
-            })
-            .collect();
+            .map(|entry| entry.parse::<IpNet>().expect("valid built-in proxy CIDR"))
+            .collect());
     }
     entries
         .into_iter()
