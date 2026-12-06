@@ -4628,6 +4628,52 @@ async fn import_statement_metadata_and_commit_faults_are_reported() {
         .await;
 }
 
+#[cfg(feature = "test-faults")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires MariaDB on 127.0.0.1:3307"]
+async fn import_deadline_between_batches_is_reported() {
+    require_mysql();
+    let database = database_name("lagun_import_deadline");
+    let admin = TestServer::start(None, &[]).await;
+    let admin_session = admin.create_session("dev").await;
+    admin
+        .execute(&admin_session, &format!("CREATE DATABASE `{database}`"))
+        .await;
+    admin
+        .execute(
+            &admin_session,
+            &format!("CREATE TABLE `{database}`.items (id INT PRIMARY KEY, name VARCHAR(20))"),
+        )
+        .await;
+    let server = TestServer::start_with(
+        None,
+        &[],
+        None,
+        &[
+            ("LAGUN_TEST_IMPORT_LOOP_DELAY_MS", "200"),
+            ("LAGUN_IMPORT_MAX_RUNTIME_SECONDS", "0.05"),
+        ],
+    )
+    .await;
+    let session = server.create_session(&database).await;
+    let (status, body) = import_request(
+        &server,
+        &session,
+        "",
+        Some(json!({"database": database, "table": "items", "format": "csv"})),
+        Some(b"id,name\n1,one\n2,two\n".to_vec()),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["ok"], false, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("limit")),
+        "{body}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires MariaDB on 127.0.0.1:3307"]
 async fn import_dump_scope_errors_and_timeouts_are_reported() {

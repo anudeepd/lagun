@@ -17,6 +17,16 @@ use sqlparser::parser::Parser;
 /// grammar parse on every request.
 const MAX_AST_BYTES: usize = 16 * 1024;
 
+#[cfg(test)]
+thread_local! {
+    static PARSER_PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn set_parser_panic(value: bool) {
+    PARSER_PANIC.with(|flag| flag.set(value));
+}
+
 /// Schema-qualified table references found by the MySQL grammar.
 ///
 /// Returns `None` when the statement is too large or `sqlparser` rejects it.
@@ -30,6 +40,10 @@ pub(super) fn referenced_schemas(statement: &str) -> Option<BTreeSet<String>> {
     // A parser bug must not take down a request. If it panics, the token
     // scanner result is still used, exactly as for a syntax error.
     let statements = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        #[cfg(test)]
+        if PARSER_PANIC.with(|value| value.get()) {
+            panic!("injected parser panic");
+        }
         Parser::parse_sql(&MySqlDialect {}, &unwrapped)
     }))
     .ok()?
@@ -209,5 +223,13 @@ mod tests {
                 "{sql}: token {token:?} vs combined {combined:?}"
             );
         }
+    }
+
+    #[test]
+    fn parser_panics_fall_back_to_the_token_scanner() {
+        set_parser_panic(true);
+        assert_eq!(referenced_schemas("SELECT 1"), None);
+        set_parser_panic(false);
+        assert!(referenced_schemas("SELECT 1").is_some());
     }
 }

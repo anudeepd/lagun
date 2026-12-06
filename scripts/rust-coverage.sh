@@ -51,7 +51,8 @@ rm -f "$TARGET"/e2e-*.profraw
 LLVM_PROFILE_FILE="$TARGET/e2e-%p.profraw" \
   LAGUN_DB=e2e/.lagun-e2e.db \
   LAGUN_DISABLE_KEYRING=1 \
-  "$SERVER_BIN" serve --port 8080 --no-open \
+  LAGUN_TEST_SKIP_OPEN=1 \
+  "$SERVER_BIN" serve --port 8080 --open --reload \
   >"$TARGET/e2e-server.log" 2>&1 &
 SERVER_PID=$!
 
@@ -63,6 +64,8 @@ if ! curl -sf http://127.0.0.1:8080/healthz >/dev/null; then
   echo "error: coverage server did not become ready; see $TARGET/e2e-server.log" >&2
   exit 1
 fi
+# Let the delayed browser-open task run with the test hook that skips opening.
+sleep 2
 
 E2E_STATUS=0
 (

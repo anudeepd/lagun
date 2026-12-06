@@ -486,6 +486,12 @@ async fn import_csv_inner(
         Some(first)
     };
     loop {
+        #[cfg(feature = "test-faults")]
+        if let Ok(millis) = std::env::var("LAGUN_TEST_IMPORT_LOOP_DELAY_MS")
+            && let Ok(millis) = millis.parse::<u64>()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(millis)).await;
+        }
         if Instant::now() > deadline {
             return Err(ImportFailure::Timeout(format!(
                 "Import exceeded the {}-second limit after {} rows",

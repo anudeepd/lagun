@@ -205,6 +205,27 @@ impl std::fmt::Display for PolicyError {
 
 impl std::error::Error for PolicyError {}
 
+#[cfg(test)]
+thread_local! {
+    static POLICY_FAILURE: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn set_injected_failure(step: Option<&'static str>) {
+    POLICY_FAILURE.with(|value| value.set(step));
+}
+
+#[cfg(test)]
+fn injected_failure(step: &str) -> bool {
+    POLICY_FAILURE.with(|value| value.get() == Some(step))
+}
+
+#[cfg(not(test))]
+fn injected_failure(_step: &str) -> bool {
+    false
+}
+
 impl LdapPolicyStore {
     pub fn new(path: Option<PathBuf>) -> Self {
         Self { path }
@@ -284,6 +305,11 @@ impl LdapPolicyStore {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600));
         }
+        if injected_failure("lock") {
+            return Err(PolicyError::Unavailable(
+                "LDAP configuration lock is unavailable".into(),
+            ));
+        }
         lock_file.lock_exclusive().map_err(|_| {
             PolicyError::Unavailable("LDAP configuration lock is unavailable".into())
         })?;
@@ -313,6 +339,11 @@ impl LdapPolicyStore {
         let mut document: serde_yaml::Value = serde_yaml::from_slice(&raw)
             .map_err(|_| PolicyError::Invalid("LDAP configuration is not valid YAML".into()))?;
         let allowed = mutate_allowed(&mut document, username, enabled)?;
+        if injected_failure("render") {
+            return Err(PolicyError::Invalid(
+                "LDAP configuration could not be rendered".into(),
+            ));
+        }
         let rendered = serde_yaml::to_string(&document)
             .map_err(|_| PolicyError::Invalid("LDAP configuration could not be rendered".into()))?
             .into_bytes();
@@ -349,9 +380,19 @@ impl LdapPolicyStore {
             let mut file = options.open(&temp).map_err(|_| {
                 PolicyError::Unavailable("LDAP configuration could not be replaced safely".into())
             })?;
+            if injected_failure("write") {
+                return Err(PolicyError::Unavailable(
+                    "LDAP configuration could not be replaced safely".into(),
+                ));
+            }
             file.write_all(&rendered).map_err(|_| {
                 PolicyError::Unavailable("LDAP configuration could not be replaced safely".into())
             })?;
+            if injected_failure("sync") {
+                return Err(PolicyError::Unavailable(
+                    "LDAP configuration could not be replaced safely".into(),
+                ));
+            }
             file.sync_all().map_err(|_| {
                 PolicyError::Unavailable("LDAP configuration could not be replaced safely".into())
             })?;
@@ -766,6 +807,30 @@ mod tests {
         let result = store.mutate("bob", true, None);
         assert!(matches!(result, Err(PolicyError::Unavailable(_))));
         std::fs::remove_dir(&temp).unwrap();
+    }
+
+    #[test]
+    fn injected_replacement_failures_are_reported() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("ldapgate.yaml");
+        write_config(&path, "ldap:\n  allowed_users:\n    - alice\n");
+        let store = LdapPolicyStore::new(Some(path));
+        for step in ["lock", "render", "write", "sync"] {
+            set_injected_failure(Some(step));
+            let result = store.mutate("bob", true, None);
+            set_injected_failure(None);
+            if step == "render" {
+                assert!(
+                    matches!(result, Err(PolicyError::Invalid(_))),
+                    "{step}: {result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(PolicyError::Unavailable(_))),
+                    "{step}: {result:?}"
+                );
+            }
+        }
     }
 
     #[cfg(all(unix, feature = "test-faults"))]
