@@ -1,9 +1,7 @@
 //! Saved-connection CRUD and connection probes.
 
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use axum::Json;
@@ -12,8 +10,6 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Error as MyError, IoError};
-use parking_lot::Mutex;
-use tokio::sync::Semaphore;
 
 use crate::auth::Identity;
 use crate::db::net::require_host_allowed;
@@ -25,9 +21,6 @@ use crate::state::{AppState, filter_databases, outside_ceiling};
 
 use super::{json_detail, validation_error, validation_issue};
 
-static PROBE_SEMAPHORE: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(3));
-static PROBE_WINDOWS: LazyLock<Mutex<HashMap<String, Vec<Instant>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
 const PROBE_RATE_LIMIT: usize = 60;
 const PROBE_WINDOW: Duration = Duration::from_secs(60);
 const PROBE_WINDOW_MAX_CALLERS: usize = 1024;
@@ -174,7 +167,7 @@ pub async fn delete_session(
     if !removed {
         return Err(ApiError::not_found("Session not found"));
     }
-    super::table_ops::invalidate_analyze_cache(Some(&session_id));
+    super::table_ops::invalidate_analyze_cache(&state, Some(&session_id));
     state.pools.close_pool(&session_id).await;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -192,8 +185,9 @@ pub async fn probe_connection(
             .map(|Extension(connect)| connect.0.ip().to_string())
             .unwrap_or_else(|| "unknown".to_string())
     });
-    check_probe_rate_limit(&caller)?;
-    let _permit = PROBE_SEMAPHORE
+    check_probe_rate_limit(&state, &caller)?;
+    let _permit = state
+        .probe_slots
         .acquire()
         .await
         .map_err(|_| ApiError::service_unavailable("Probe capacity is unavailable"))?;
@@ -236,8 +230,9 @@ pub async fn test_session(
             .map(|Extension(connect)| connect.0.ip().to_string())
             .unwrap_or_else(|| "unknown".to_string())
     });
-    check_probe_rate_limit(&caller)?;
-    let _permit = PROBE_SEMAPHORE
+    check_probe_rate_limit(&state, &caller)?;
+    let _permit = state
+        .probe_slots
         .acquire()
         .await
         .map_err(|_| ApiError::service_unavailable("Probe capacity is unavailable"))?;
@@ -332,9 +327,9 @@ fn probe_error(error: &MyError, detailed: bool) -> String {
     "The connection could not be established.".to_string()
 }
 
-fn check_probe_rate_limit(caller: &str) -> Result<(), ApiError> {
+fn check_probe_rate_limit(state: &AppState, caller: &str) -> Result<(), ApiError> {
     let now = Instant::now();
-    let mut windows = PROBE_WINDOWS.lock();
+    let mut windows = state.probe_windows.lock();
     let window = windows.entry(caller.to_string()).or_default();
     window.retain(|stamp| now.duration_since(*stamp) < PROBE_WINDOW);
     if window.len() >= PROBE_RATE_LIMIT {

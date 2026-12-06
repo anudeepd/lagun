@@ -155,6 +155,7 @@ impl From<crate::store::StoreError> for ApiError {
             crate::store::StoreError::BadCursor => {
                 ApiError::bad_request("invalid connection cursor")
             }
+            crate::store::StoreError::Other(message) => ApiError::internal(message),
         }
     }
 }

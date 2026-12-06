@@ -50,6 +50,12 @@ impl PresenceRegistry {
             .remove(&(username.to_string(), client_id.to_string()));
     }
 
+    pub fn reap(&self) {
+        let now = Instant::now();
+        self.records
+            .retain(|_, record| now.duration_since(record.seen) < PRESENCE_TTL);
+    }
+
     pub fn list(&self) -> Vec<PresenceEntry> {
         let now = Instant::now();
         self.records

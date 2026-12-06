@@ -45,14 +45,14 @@ impl From<CryptoError> for CredentialDecryptError {
 /// a password can still serve reads, exactly like the Python server.
 pub struct Crypto {
     config: CryptoConfig,
-    fernet: OnceCell<Option<Arc<Fernet>>>,
+    fernet: Arc<OnceCell<Option<Arc<Fernet>>>>,
 }
 
 impl Crypto {
     pub fn new(config: CryptoConfig) -> Self {
         Self {
             config,
-            fernet: OnceCell::new(),
+            fernet: Arc::new(OnceCell::new()),
         }
     }
 
@@ -235,14 +235,17 @@ pub fn derive_key(passphrase: &str, salt: &[u8]) -> String {
     URL_SAFE.encode(&key[..])
 }
 
+pub fn fernet_from_passphrase(passphrase: &str, salt: &[u8]) -> Result<Fernet, CryptoError> {
+    let key = derive_key(passphrase, salt);
+    Fernet::new(&key).ok_or_else(|| CryptoError::Unavailable("bad derived key".into()))
+}
+
 pub fn encrypt_with_passphrase(
     password: &str,
     passphrase: &str,
     salt: &[u8],
 ) -> Result<String, CryptoError> {
-    let key = derive_key(passphrase, salt);
-    let fernet =
-        Fernet::new(&key).ok_or_else(|| CryptoError::Unavailable("bad derived key".into()))?;
+    let fernet = fernet_from_passphrase(passphrase, salt)?;
     Ok(fernet.encrypt(password.as_bytes()))
 }
 
@@ -251,9 +254,7 @@ pub fn decrypt_with_passphrase(
     passphrase: &str,
     salt: &[u8],
 ) -> Result<Zeroizing<String>, CryptoError> {
-    let key = derive_key(passphrase, salt);
-    let fernet =
-        Fernet::new(&key).ok_or_else(|| CryptoError::Unavailable("bad derived key".into()))?;
+    let fernet = fernet_from_passphrase(passphrase, salt)?;
     let plaintext = fernet.decrypt(token).map_err(|_| CryptoError::Passphrase)?;
     let text = String::from_utf8(plaintext).map_err(|_| CryptoError::Passphrase)?;
     Ok(Zeroizing::new(text))
@@ -293,6 +294,22 @@ mod tests {
         assert_eq!(key, PY_DERIVED_KEY);
         let plaintext = decrypt_with_passphrase(PY_PASSPHRASE_TOKEN, "hunter2", &salt).unwrap();
         assert_eq!(&*plaintext, "p@ssw0rd");
+    }
+
+    #[tokio::test]
+    async fn clones_share_one_master_key() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = CryptoConfig {
+            keyring_service: "lagun-test".into(),
+            keyring_account: "unused".into(),
+            fallback_key_path: directory.path().join("master.key"),
+            disable_keyring: true,
+        };
+        let first = Crypto::new(config.clone());
+        let second = first.clone();
+        let token = first.encrypt_password("secret").await.unwrap();
+        let plaintext = second.decrypt_password(&token).await.unwrap();
+        assert_eq!(&*plaintext, "secret");
     }
 
     #[test]

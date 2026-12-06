@@ -4,7 +4,6 @@
 //! Python server, so an existing `~/.lagun/lagun.db` opens in place.
 
 use std::path::Path;
-use std::str::FromStr;
 use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -40,7 +39,10 @@ fn now_stored() -> String {
 pub fn parse_stored(value: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(value)
         .map(|parsed| parsed.with_timezone(&Utc))
-        .unwrap_or_else(|_| Utc::now())
+        .unwrap_or_else(|error| {
+            tracing::warn!(%value, %error, "stored timestamp is invalid; using the Unix epoch");
+            DateTime::<Utc>::UNIX_EPOCH
+        })
 }
 
 fn parse_session(row: &sqlx::sqlite::SqliteRow) -> SessionRead {
@@ -72,7 +74,12 @@ fn parse_databases(value: Option<String>) -> Vec<String> {
 }
 
 impl Store {
-    pub async fn open(path: &Path, crypto: Crypto, busy: Duration) -> StoreResult<Self> {
+    pub async fn open(
+        path: &Path,
+        crypto: Crypto,
+        busy: Duration,
+        max_connections: u32,
+    ) -> StoreResult<Self> {
         if let Some(parent) = path.parent() {
             if let Err(error) = std::fs::create_dir_all(parent) {
                 tracing::warn!(path = %parent.display(), error = %error, "could not create the store directory");
@@ -85,15 +92,15 @@ impl Store {
                 }
             }
         }
-        let options = SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))
-            .unwrap_or_else(|_| SqliteConnectOptions::new().filename(path))
+        let options = SqliteConnectOptions::new()
+            .filename(path)
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
             .busy_timeout(busy.max(Duration::from_millis(1000)))
             .foreign_keys(false);
         let pool = SqlitePoolOptions::new()
-            .max_connections(8)
+            .max_connections(max_connections.max(1))
             .min_connections(1)
             .acquire_timeout(busy + Duration::from_secs(1))
             .connect_with(options)
@@ -408,7 +415,7 @@ impl Store {
         .await?;
         self.get_session(&id, owner)
             .await?
-            .ok_or(StoreError::BadCursor)
+            .ok_or_else(|| StoreError::Other("session vanished after insert".to_string()))
     }
 
     pub async fn update_session(
@@ -814,27 +821,6 @@ impl Store {
 
     // -- settings ----------------------------------------------------------
 
-    pub async fn get_setting(&self, key: &str) -> StoreResult<Option<String>> {
-        Ok(
-            sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
-                .bind(key)
-                .fetch_optional(&self.pool)
-                .await?,
-        )
-    }
-
-    pub async fn set_setting(&self, key: &str, value: &str) -> StoreResult<()> {
-        sqlx::query(
-            "INSERT INTO settings (key, value) VALUES (?, ?) \
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        )
-        .bind(key)
-        .bind(value)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
     // -- managed connection sync ------------------------------------------
 
     pub async fn upsert_managed_session(&self, profile: &ManagedProfile) -> StoreResult<()> {
@@ -916,14 +902,6 @@ impl Store {
         }
         Ok(())
     }
-
-    pub async fn shared_access_users(&self, session_id: &str) -> StoreResult<Vec<String>> {
-        let rows = sqlx::query("SELECT username FROM shared_session_access WHERE session_id=?")
-            .bind(session_id)
-            .fetch_all(&self.pool)
-            .await?;
-        Ok(rows.into_iter().map(|row| row.get("username")).collect())
-    }
 }
 
 fn contains_pattern(value: &str) -> String {
@@ -964,6 +942,8 @@ pub enum StoreError {
     Crypto(#[from] CryptoError),
     #[error("invalid connection cursor")]
     BadCursor,
+    #[error("{0}")]
+    Other(String),
 }
 
 pub type StoreResult<T> = Result<T, StoreError>;

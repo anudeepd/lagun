@@ -104,7 +104,11 @@ pub async fn users(
         .ldap
         .as_ref()
         .ok_or_else(|| ApiError::forbidden("Administrator access denied"))?;
-    let snapshot = ldap.policy.snapshot().map_err(policy_error)?;
+    let policy = ldap.policy.clone();
+    let snapshot = tokio::task::spawn_blocking(move || policy.snapshot())
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?
+        .map_err(policy_error)?;
     let allowed: HashSet<String> = snapshot
         .allowed_users
         .iter()
@@ -169,10 +173,15 @@ pub async fn add_user(
     {
         return Err(ApiError::unprocessable("expected_fingerprint is too long"));
     }
-    let mutation = ldap
-        .policy
-        .mutate(&username, true, payload.expected_fingerprint.as_deref())
-        .map_err(policy_error)?;
+    let policy = ldap.policy.clone();
+    let username_for_policy = username.clone();
+    let expected = payload.expected_fingerprint.clone();
+    let mutation = tokio::task::spawn_blocking(move || {
+        policy.mutate(&username_for_policy, true, expected.as_deref())
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?
+    .map_err(policy_error)?;
     ldap.apply_mutation(mutation.allowed_users, mutation.fingerprint.clone());
     Ok(Json(AdminUserAddResult {
         ok: true,
@@ -208,10 +217,15 @@ pub async fn remove_user(
     let expected = payload
         .as_ref()
         .and_then(|Json(payload)| payload.expected_fingerprint.as_deref());
-    let mutation = ldap
-        .policy
-        .mutate(&username, false, expected)
-        .map_err(policy_error)?;
+    let policy = ldap.policy.clone();
+    let username_for_policy = username.clone();
+    let expected = expected.map(str::to_string);
+    let mutation = tokio::task::spawn_blocking(move || {
+        policy.mutate(&username_for_policy, false, expected.as_deref())
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?
+    .map_err(policy_error)?;
     ldap.apply_mutation(mutation.allowed_users, mutation.fingerprint.clone());
     Ok(Json(AdminUserRemovalResult {
         ok: true,

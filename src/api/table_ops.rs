@@ -1,14 +1,11 @@
 //! Table and index management endpoints.
 
-use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::{Extension, Path, RawQuery, State};
 use axum::http::StatusCode;
-use parking_lot::Mutex;
 
 use crate::auth::Identity;
 use crate::db::util::{
@@ -28,13 +25,8 @@ use super::validation_error;
 const ANALYZE_THROTTLE: Duration = Duration::from_secs(600);
 const ANALYZE_SIZE_LIMIT: i64 = 1 << 30;
 
-type AnalyzeKey = (String, String, String);
-type AnalyzeCache = HashMap<AnalyzeKey, Instant>;
-
-static LAST_ANALYZE: LazyLock<Mutex<AnalyzeCache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-
-pub fn invalidate_analyze_cache(session_id: Option<&str>) {
-    let mut cache = LAST_ANALYZE.lock();
+pub fn invalidate_analyze_cache(state: &AppState, session_id: Option<&str>) {
+    let mut cache = state.analyze_cache.lock();
     match session_id {
         Some(session_id) => cache.retain(|(session, _, _), _| session != session_id),
         None => cache.clear(),
@@ -136,7 +128,8 @@ pub async fn analyze_table(
     let mut lease = opened.lease;
     let key = (session_id.clone(), database.clone(), table.clone());
     let now = Instant::now();
-    let throttled = LAST_ANALYZE
+    let throttled = state
+        .analyze_cache
         .lock()
         .get(&key)
         .is_some_and(|last| now.duration_since(*last) < ANALYZE_THROTTLE);
@@ -162,7 +155,7 @@ pub async fn analyze_table(
                 quote_ident(&table)?
             );
             rows(&state, &mut lease, &sql).await?;
-            LAST_ANALYZE.lock().insert(key, now);
+            state.analyze_cache.lock().insert(key, now);
             true
         }
     };

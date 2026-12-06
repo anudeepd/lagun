@@ -26,11 +26,11 @@ clippy:
 	cargo clippy --all-targets -- -D warnings
 
 licenses:
-	node scripts/generate-third-party-licenses.py
+	python3 scripts/generate-third-party-licenses.py
 
 e2e: release
-	./scripts/dev-mysql.sh start
-	cd e2e && E2E_MYSQL_PORT=3307 npx playwright test --reporter=line
+	./scripts/e2e-mysql.sh start
+	cd e2e && E2E_MYSQL_PORT=3308 npx playwright test --reporter=line; status=$$?; cd ..; ./scripts/e2e-mysql.sh stop; exit $$status
 
 mysql-start:
 	./scripts/dev-mysql.sh start

@@ -70,6 +70,7 @@ mod tests {
         Config {
             db_path: PathBuf::from(":memory:"),
             sqlite_busy: Duration::from_secs(1),
+            sqlite_pool_size: 8,
             audit_warning_interval: Duration::from_secs(60),
             pool_max_size: 10,
             global_connection_limit: 100,

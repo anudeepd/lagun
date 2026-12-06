@@ -27,7 +27,7 @@ pub struct SessionRead {
     pub is_default: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct SessionCreate {
     pub name: String,
     #[serde(default = "default_host")]
@@ -47,7 +47,7 @@ pub struct SessionCreate {
     pub selected_databases: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 pub struct SessionUpdate {
     #[serde(default)]
     pub name: Option<String>,
@@ -78,7 +78,7 @@ pub struct TestResult {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct ProbeRequest {
     #[serde(default = "default_host")]
     pub host: String,

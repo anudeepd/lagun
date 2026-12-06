@@ -29,7 +29,7 @@ const EXPORT_STREAM_CHARS: usize = 256 * 1024;
 const MAX_PK_ROWS: usize = 10_000;
 const MAX_PK_COLUMNS: usize = 50_000;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct ExportRequest {
     pub database: String,
     #[serde(default)]

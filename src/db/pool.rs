@@ -16,7 +16,7 @@ use crate::config::Config;
 use crate::error::{DatabaseCapacityError, DatabaseConnectionError};
 use crate::store::Store;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SessionSpec {
     pub id: String,
     pub name: String,
@@ -91,7 +91,7 @@ pub fn probe_opts(host: &str, port: u16, username: &str, password: &str, ssl: bo
 
 pub struct ManagedPool {
     pub spec: SessionSpec,
-    opts: Opts,
+    control_opts: Opts,
     pool: Pool,
     active: AtomicUsize,
     active_ids: Mutex<HashSet<u32>>,
@@ -256,9 +256,12 @@ impl PoolRegistry {
             .unwrap_or_default();
         let spec = SessionSpec::from_session(&session, password);
         let opts = spec.opts(&self.config);
+        let mut control_spec = spec.clone();
+        control_spec.default_db = None;
+        let control_opts = control_spec.opts(&self.config);
         let managed = Arc::new(ManagedPool {
             spec,
-            opts: opts.clone(),
+            control_opts,
             pool: Pool::new(opts),
             active: AtomicUsize::new(0),
             active_ids: Mutex::new(HashSet::new()),
@@ -313,7 +316,7 @@ impl PoolRegistry {
     /// for KILL commands when every pooled connection may be busy.
     pub async fn connect_control(&self, session_id: &str) -> Result<Conn, DatabaseConnectionError> {
         let pool = self.get_pool(session_id, None).await?;
-        Conn::new(pool.opts.clone())
+        Conn::new(pool.control_opts.clone())
             .await
             .map_err(|error| DatabaseConnectionError {
                 session_name: pool.name().to_string(),
@@ -355,7 +358,7 @@ impl PoolRegistry {
         if ids.is_empty() {
             return;
         }
-        let Ok(mut conn) = Conn::new(pool.opts.clone()).await else {
+        let Ok(mut conn) = Conn::new(pool.control_opts.clone()).await else {
             return;
         };
         for id in ids {
@@ -431,28 +434,6 @@ impl PoolRegistry {
 
     pub fn active_query_count(&self) -> usize {
         0
-    }
-
-    pub fn pool_count(&self) -> usize {
-        self.pools.len()
-    }
-
-    pub fn connection_count(&self) -> usize {
-        self.config
-            .global_connection_limit
-            .saturating_sub(self.global.available_permits())
-    }
-
-    pub async fn snapshot(&self) -> Vec<(String, usize, Duration)> {
-        let mut out = Vec::new();
-        for entry in self.pools.iter() {
-            out.push((
-                entry.key().clone(),
-                entry.value().active(),
-                entry.value().idle_for(),
-            ));
-        }
-        out
     }
 }
 

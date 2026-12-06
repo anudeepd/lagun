@@ -78,6 +78,7 @@ pub struct LdapConfig {
 pub struct Config {
     pub db_path: PathBuf,
     pub sqlite_busy: Duration,
+    pub sqlite_pool_size: u32,
     pub audit_warning_interval: Duration,
 
     pub pool_max_size: usize,
@@ -220,6 +221,7 @@ impl Config {
                 "LAGUN_SQLITE_BUSY_SECONDS",
                 10.0,
             )),
+            sqlite_pool_size: env_positive_int("LAGUN_SQLITE_POOL_SIZE", 8).min(64) as u32,
             audit_warning_interval: Duration::from_secs_f64(
                 env_raw("LAGUN_AUDIT_WRITE_WARNING_INTERVAL_SECONDS")
                     .and_then(|value| value.trim().parse::<f64>().ok())

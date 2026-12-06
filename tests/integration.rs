@@ -160,7 +160,7 @@ fn database_name(prefix: &str) -> String {
     format!("{prefix}_{}", uuid::Uuid::new_v4().simple())
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires MariaDB on 127.0.0.1:3307"]
 async fn query_and_row_editing_round_trip() {
     require_mysql();
@@ -271,7 +271,7 @@ async fn query_and_row_editing_round_trip() {
         .await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires MariaDB on 127.0.0.1:3307"]
 async fn concurrent_queries_do_not_share_connection_state() {
     require_mysql();
@@ -343,7 +343,7 @@ async fn concurrent_queries_do_not_share_connection_state() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires MariaDB on 127.0.0.1:3307"]
 async fn export_and_import_round_trip() {
     require_mysql();
@@ -441,7 +441,7 @@ async fn export_and_import_round_trip() {
         .await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires MariaDB on 127.0.0.1:3307"]
 async fn a_running_query_can_be_cancelled_and_the_pool_recovers() {
     require_mysql();
@@ -498,7 +498,69 @@ async fn a_running_query_can_be_cancelled_and_the_pool_recovers() {
         .await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires MariaDB on 127.0.0.1:3307"]
+async fn config_backup_round_trip_between_servers() {
+    require_mysql();
+    let source = TestServer::start(None, &[]).await;
+    let session_id = source.create_session("dev").await;
+    let sessions: Value = source
+        .client()
+        .get(format!("{}/api/v1/sessions", source.base))
+        .send()
+        .await
+        .expect("source sessions")
+        .json()
+        .await
+        .expect("source json");
+    let session_name = sessions[0]["name"].as_str().expect("name").to_string();
+
+    let export = source
+        .client()
+        .post(format!("{}/api/v1/config/export", source.base))
+        .json(&json!({"passphrase": "backup-pass"}))
+        .send()
+        .await
+        .expect("export config");
+    assert_eq!(export.status(), 200);
+    let bytes = export.bytes().await.expect("export bytes");
+    let document: Value = serde_json::from_slice(&bytes).expect("export json");
+    assert_eq!(document["version"], 1);
+    assert_eq!(document["kdf"], "pbkdf2-hmac-sha256");
+    assert_eq!(document["sessions"][0]["source_id"], session_id);
+
+    let target = TestServer::start(None, &[]).await;
+    let imported = target
+        .client()
+        .post(format!("{}/api/v1/config/import", target.base))
+        .multipart(
+            reqwest::multipart::Form::new()
+                .part(
+                    "file",
+                    reqwest::multipart::Part::bytes(bytes.to_vec()).file_name("backup.json"),
+                )
+                .text("passphrase", "backup-pass"),
+        )
+        .send()
+        .await
+        .expect("import config")
+        .json::<Value>()
+        .await
+        .expect("import json");
+    assert_eq!(imported["imported"], 1, "{imported}");
+    let sessions: Value = target
+        .client()
+        .get(format!("{}/api/v1/sessions", target.base))
+        .send()
+        .await
+        .expect("target sessions")
+        .json()
+        .await
+        .expect("target json");
+    assert_eq!(sessions[0]["name"], session_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires MariaDB on 127.0.0.1:3307"]
 async fn ldap_mode_trusts_only_the_proxy_and_edits_the_allowlist() {
     require_mysql();

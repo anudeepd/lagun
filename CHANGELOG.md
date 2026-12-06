@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.4.0] - 2026-12-06
 
-### Changed
+### Server
 
 - **Rust server.** The Python FastAPI backend is replaced by a single Rust
   binary that serves the API and the embedded SPA. The SQLite schema, saved
@@ -20,8 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   more than one statement instead of silently running only the first. The SPA
   already splits scripts before sending them.
 - **Measured performance.** On an Apple M6 with local MariaDB, idle memory fell
-  from 68 MB to 14.5 MB, `/sessions` throughput rose from 2.3k to 68k req/s,
-  `SELECT 1` from 1.5k to 49k req/s, and a 22 MB export from 0.49 s to 0.07 s.
+  from 68 MB to 14.6 MB, `/sessions` throughput rose from 2.3k to 66k req/s,
+  `SELECT 1` from 1.5k to 51k req/s, and a 22 MB export from 0.50 s to 0.08 s.
   See `docs/BENCHMARKS.md`.
 
 ### Removed
@@ -29,11 +29,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Python packaging, `uv`, Ruff, pytest, and the `lagun` Python package.
 - The embedded Python LDAPGate middleware.
 
-### Added
+### Frontend
 
 - **JSON row export.** Result and table exports can download or copy displayed and selected rows as JSON. The grid's selection checkbox stays pinned while horizontally scrolling.
 
-### Changed
+### Frontend behavior
 
 - **ES2023 frontend target.** The TypeScript baseline now includes the copying array APIs, and the schema and column pickers use `toSorted()` instead of copying an array before sorting.
 

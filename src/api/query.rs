@@ -89,7 +89,7 @@ pub async fn execute_query(
         .begin(
             &session_id,
             request.execution_id.as_deref(),
-            identity.username.as_deref().unwrap_or(""),
+            identity.username.as_deref().unwrap_or("local"),
             effective_db.clone(),
             request.tab_id.clone(),
             &stripped,
@@ -160,6 +160,11 @@ pub async fn execute_query(
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(error) => {
+            let error = if active.is_cancelled() {
+                ExecFailure::Cancelled
+            } else {
+                error
+            };
             return Ok(Json(
                 exec_failure_result(
                     &error,

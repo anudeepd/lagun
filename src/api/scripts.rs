@@ -228,7 +228,7 @@ pub async fn execute_script(
         .begin(
             &session_id,
             Some(&request.execution_id),
-            identity.username.as_deref().unwrap_or(""),
+            identity.username.as_deref().unwrap_or("local"),
             request.database.clone(),
             request.tab_id.clone(),
             &request
@@ -528,7 +528,7 @@ pub async fn execute_sequential(
         .begin(
             &session_id,
             Some(&request.execution_id),
-            identity.username.as_deref().unwrap_or(""),
+            identity.username.as_deref().unwrap_or("local"),
             request.database.clone(),
             request.tab_id.clone(),
             &request.sql,
@@ -552,9 +552,11 @@ pub async fn execute_sequential(
     let mut executed = 0usize;
     let mut failed_index = None;
     let mut error_message = None;
+    let mut timed_out = false;
     for (index, statement) in statements.iter().enumerate() {
         if Instant::now() > deadline || active.is_cancelled() {
             failed_index = Some(index);
+            timed_out = !active.is_cancelled();
             error_message = Some(if active.is_cancelled() {
                 "Script cancelled".to_string()
             } else {
@@ -602,6 +604,7 @@ pub async fn execute_sequential(
             }
             Err(error) => {
                 failed_index = Some(index);
+                timed_out = matches!(error, ExecFailure::Timeout);
                 error_message = Some(format!(
                     "{}. Earlier statement effects may already be committed.",
                     error
@@ -626,6 +629,13 @@ pub async fn execute_sequential(
                 break;
             }
         }
+    }
+    if timed_out {
+        let _ = state
+            .pools
+            .kill_thread(&session_id, lease.thread_id())
+            .await;
+        lease.disconnect().await;
     }
     drop(guard);
     Ok(Json(SequentialScriptResult {

@@ -1,6 +1,6 @@
 //! Shared application state.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -23,17 +23,27 @@ pub struct AppState {
     pub presence: Arc<PresenceRegistry>,
     pub queries: Arc<QueryRegistry>,
     pub export_slots: Arc<tokio::sync::Semaphore>,
+    pub probe_slots: Arc<tokio::sync::Semaphore>,
+    pub probe_windows: parking_lot::Mutex<HashMap<String, Vec<Instant>>>,
+    pub analyze_cache: parking_lot::Mutex<HashMap<(String, String, String), Instant>>,
     pub audit: Arc<AuditSink>,
     pub ldap: Option<Arc<LdapRuntime>>,
     pub ready: AtomicBool,
     pub started: Instant,
     reaper: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    presence_reaper: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl AppState {
     pub async fn new(config: Arc<Config>) -> anyhow::Result<Arc<Self>> {
         let crypto = Crypto::new(config.crypto.clone());
-        let store = Store::open(&config.db_path, crypto.clone(), config.sqlite_busy).await?;
+        let store = Store::open(
+            &config.db_path,
+            crypto.clone(),
+            config.sqlite_busy,
+            config.sqlite_pool_size,
+        )
+        .await?;
         let ldap = match &config.ldap {
             Some(ldap_config) => Some(LdapRuntime::load(ldap_config.clone()).map_err(|error| {
                 anyhow::anyhow!(
@@ -64,20 +74,36 @@ impl AppState {
         let export_concurrency = config.export_max_concurrency;
         let pools = PoolRegistry::new(config.clone(), store.clone());
         let reaper = pools.start_reaper();
+        let presence = PresenceRegistry::new();
+        let presence_reaper = {
+            let presence = presence.clone();
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    interval.tick().await;
+                    presence.reap();
+                }
+            })
+        };
         let audit = AuditSink::start(store.clone(), config.clone());
         Ok(Arc::new(Self {
             config,
             store,
             crypto,
             pools,
-            presence: PresenceRegistry::new(),
+            presence,
             queries: QueryRegistry::new(),
             export_slots: Arc::new(tokio::sync::Semaphore::new(export_concurrency)),
+            probe_slots: Arc::new(tokio::sync::Semaphore::new(3)),
+            probe_windows: parking_lot::Mutex::new(HashMap::new()),
+            analyze_cache: parking_lot::Mutex::new(HashMap::new()),
             audit,
             ldap,
             ready: AtomicBool::new(true),
             started: Instant::now(),
             reaper: parking_lot::Mutex::new(Some(reaper)),
+            presence_reaper: parking_lot::Mutex::new(Some(presence_reaper)),
         }))
     }
 
@@ -92,6 +118,9 @@ impl AppState {
     pub async fn shutdown(&self) {
         self.ready.store(false, Ordering::Release);
         if let Some(handle) = self.reaper.lock().take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.presence_reaper.lock().take() {
             handle.abort();
         }
         self.pools.close_all().await;

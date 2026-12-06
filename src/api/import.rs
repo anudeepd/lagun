@@ -427,7 +427,7 @@ async fn import_csv_inner(
     let db_q = quote(&config.database)?;
     let table = config.table.as_deref().unwrap_or_default();
     let table_q = quote(table)?;
-    let first = read_record(reader)?;
+    let first = blocking(|| read_record(reader))?;
     let Some(first) = first else {
         return Err(ImportFailure::Api(ApiError::bad_request("File is empty")));
     };
@@ -487,12 +487,14 @@ async fn import_csv_inner(
                 rows_processed
             )));
         }
-        let (batch, next_pending, eof) = read_batch(
-            reader,
-            pending,
-            config.batch_size as usize,
-            state.config.import_max_batch_bytes,
-        )?;
+        let (batch, next_pending, eof) = blocking(|| {
+            read_batch(
+                reader,
+                pending,
+                config.batch_size as usize,
+                state.config.import_max_batch_bytes,
+            )
+        })?;
         pending = next_pending;
         if batch.is_empty() {
             break;
@@ -657,14 +659,15 @@ async fn import_dump(
     let mut timed_out = false;
     let mut current_db = config.database.clone();
     loop {
-        let (statement, statement_line) = match statements.next_statement() {
-            Ok(Some(statement)) => statement,
-            Ok(None) => break,
-            Err(parse_error) => {
-                error = Some(format!("SQL parse error: {parse_error}"));
-                break;
-            }
-        };
+        let (statement, statement_line) =
+            match tokio::task::block_in_place(|| statements.next_statement()) {
+                Ok(Some(statement)) => statement,
+                Ok(None) => break,
+                Err(parse_error) => {
+                    error = Some(format!("SQL parse error: {parse_error}"));
+                    break;
+                }
+            };
         if Instant::now() > deadline {
             error = Some(format!(
                 "Import exceeded the {}-second limit after {processed} statements",
@@ -935,6 +938,16 @@ fn quote(name: &str) -> Result<String, ImportFailure> {
 fn literal(value: &str) -> String {
     crate::db::util::escape_json_value(&Value::String(value.to_string()))
         .unwrap_or_else(|_| "NULL".to_string())
+}
+
+fn blocking<T>(operation: impl FnOnce() -> T) -> T {
+    if tokio::runtime::Handle::current().runtime_flavor()
+        == tokio::runtime::RuntimeFlavor::CurrentThread
+    {
+        operation()
+    } else {
+        tokio::task::block_in_place(operation)
+    }
 }
 
 fn remaining(deadline: Instant, total: Duration) -> Duration {

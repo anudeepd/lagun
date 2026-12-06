@@ -150,49 +150,8 @@ pub async fn run_statement(
 }
 
 /// Execute a statement and drain any result sets.
-pub async fn run_drop(
-    lease: &mut Lease,
-    sql: &str,
-    max_runtime: Duration,
-) -> Result<(), ExecFailure> {
-    let conn = lease.conn();
-    let result = tokio::time::timeout(max_runtime, async {
-        let query_result = conn
-            .query_iter(sql)
-            .await
-            .map_err(|error| ExecFailure::Mysql(format_mysql_error(&error)))?;
-        query_result
-            .drop_result()
-            .await
-            .map_err(|error| ExecFailure::Mysql(format_mysql_error(&error)))
-    })
-    .await;
-    match result {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(error)) => Err(error),
-        Err(_) => Err(ExecFailure::Timeout),
-    }
-}
-
 /// Query that returns a single row of scalar values (used by probes and schema
 /// introspection). Values are already JSON-serialized.
-pub async fn run_row(
-    lease: &mut Lease,
-    sql: &str,
-    max_runtime: Duration,
-) -> Result<Vec<serde_json::Value>, ExecFailure> {
-    let outcome = run_query(lease, sql, 100_000, max_runtime).await?;
-    Ok(outcome.rows.into_iter().next().unwrap_or_default())
-}
-
-pub async fn run_rows(
-    lease: &mut Lease,
-    sql: &str,
-    max_runtime: Duration,
-) -> Result<Vec<Vec<serde_json::Value>>, ExecFailure> {
-    Ok(run_query(lease, sql, 1_000_000, max_runtime).await?.rows)
-}
-
 pub fn format_mysql_error(error: &mysql_async::Error) -> String {
     match error {
         mysql_async::Error::Server(server) => {

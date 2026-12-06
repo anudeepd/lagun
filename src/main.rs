@@ -105,7 +105,7 @@ fn main() {
     }
 }
 
-fn init_logging(log_file: Option<&PathBuf>) {
+fn init_logging(log_file: Option<&PathBuf>) -> Option<tracing_appender::non_blocking::WorkerGuard> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let stdout_layer = tracing_subscriber::fmt::layer()
         .with_target(true)
@@ -131,18 +131,18 @@ fn init_logging(log_file: Option<&PathBuf>) {
                     .with_target(true),
             )
             .init();
-        // Keep the non-blocking writer alive for the process lifetime.
-        std::mem::forget(guard);
+        Some(guard)
     } else {
         tracing_subscriber::registry()
             .with(filter)
             .with(stdout_layer)
             .init();
+        None
     }
 }
 
 fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
-    init_logging(args.log_file.as_ref());
+    let _log_guard = init_logging(args.log_file.as_ref());
     if args.reload {
         tracing::warn!(
             "--reload is not supported by the Rust server; restart it after code changes"
@@ -264,7 +264,13 @@ fn run_audit(args: AuditArgs) -> anyhow::Result<()> {
     runtime.block_on(async move {
         let config = lagun::config::Config::from_env()?;
         let crypto = lagun::crypto::Crypto::new(config.crypto.clone());
-        let store = lagun::store::Store::open(&config.db_path, crypto, config.sqlite_busy).await?;
+        let store = lagun::store::Store::open(
+            &config.db_path,
+            crypto,
+            config.sqlite_busy,
+            config.sqlite_pool_size,
+        )
+        .await?;
         match args.command {
             Some(AuditCommand::Purge { older_than }) => {
                 let cutoff = (chrono::Utc::now() - chrono::Duration::days(older_than as i64))

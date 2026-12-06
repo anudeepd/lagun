@@ -86,16 +86,14 @@ impl QueryRegistry {
         sql: &str,
         kind: &str,
     ) -> Result<(Arc<RegisteredQuery>, String), ()> {
-        let key = format!(
-            "{session_id}:{}",
-            execution_id
-                .filter(|value| !value.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("internal-{}", uuid::Uuid::new_v4()))
-        );
+        let tracking_id = execution_id
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("auto-{}", uuid::Uuid::new_v4()));
+        let key = format!("{session_id}:{tracking_id}");
         let query = Arc::new(RegisteredQuery {
             session_id: session_id.to_string(),
-            execution_id: execution_id.unwrap_or_default().to_string(),
+            execution_id: tracking_id,
             username: username.to_string(),
             database,
             tab_id,

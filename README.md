@@ -82,6 +82,7 @@ resolved once and never change while the process runs.
 | --- | --- | --- |
 | `LAGUN_DB` | `~/.lagun/lagun.db` | SQLite metadata store |
 | `LAGUN_SQLITE_BUSY_SECONDS` | `10` | SQLite lock wait |
+| `LAGUN_SQLITE_POOL_SIZE` | `8` | SQLite metadata connections |
 | `LAGUN_DISABLE_KEYRING` | unset | Skip the OS keyring and use `~/.lagun/master.key` |
 | `LAGUN_DB_POOL_MAX_SIZE` | `10` | MySQL connections per saved connection |
 | `LAGUN_DB_GLOBAL_CONNECTION_LIMIT` | `100` | MySQL connections leased across all sessions |

@@ -90,11 +90,17 @@ impl LdapRuntime {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        let idle_timeout = document
-            .proxy
-            .as_ref()
-            .map(|proxy| proxy.idle_timeout.max(0))
-            .unwrap_or(0);
+        let idle_timeout = std::env::var("LAGUN_LDAP_IDLE_TIMEOUT")
+            .ok()
+            .and_then(|value| value.parse::<i64>().ok())
+            .filter(|value| *value >= 0)
+            .unwrap_or_else(|| {
+                document
+                    .proxy
+                    .as_ref()
+                    .map(|proxy| proxy.idle_timeout.max(0))
+                    .unwrap_or(0)
+            });
         Ok(Arc::new(Self {
             config,
             policy,
@@ -156,6 +162,7 @@ impl LdapRuntime {
     }
 }
 
+#[derive(Clone)]
 pub struct LdapPolicyStore {
     path: Option<PathBuf>,
 }

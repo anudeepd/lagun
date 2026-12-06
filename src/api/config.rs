@@ -12,9 +12,7 @@ use rand::RngCore;
 use serde_json::Value;
 
 use crate::auth::Identity;
-use crate::crypto::{
-    KDF_ITERATIONS, KDF_NAME, decrypt_with_passphrase, encode_salt, encrypt_with_passphrase,
-};
+use crate::crypto::{KDF_ITERATIONS, KDF_NAME, encode_salt, fernet_from_passphrase};
 use crate::error::ApiError;
 use crate::models::{
     ConfigImportResult, ExportRequest, ExportedSession, ServerConfig, SessionCreate, SessionExport,
@@ -30,17 +28,11 @@ pub async fn server_config(
 ) -> Json<ServerConfig> {
     let ldap_enabled = state.ldap_enabled();
     let idle = if ldap_enabled {
-        std::env::var("LAGUN_LDAP_IDLE_TIMEOUT")
-            .ok()
-            .and_then(|value| value.parse::<i64>().ok())
-            .filter(|value| *value >= 0)
-            .unwrap_or_else(|| {
-                state
-                    .ldap
-                    .as_ref()
-                    .map(|ldap| ldap.idle_timeout)
-                    .unwrap_or(0)
-            })
+        state
+            .ldap
+            .as_ref()
+            .map(|ldap| ldap.idle_timeout)
+            .unwrap_or(0)
     } else {
         0
     };
@@ -64,6 +56,11 @@ pub async fn export_config(
     let raw = state.store.list_sessions_raw().await?;
     let mut salt = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut salt);
+    let passphrase = request.passphrase.clone();
+    let fernet = tokio::task::spawn_blocking(move || fernet_from_passphrase(&passphrase, &salt))
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?
+        .map_err(|error| ApiError::internal(error.to_string()))?;
     let mut sessions = Vec::with_capacity(raw.len());
     for session in raw {
         let plaintext = state
@@ -71,8 +68,7 @@ pub async fn export_config(
             .decrypt_password(&session.password_enc)
             .await
             .map_err(|error| ApiError::from(crate::store::StoreError::Crypto(error)))?;
-        let encrypted = encrypt_with_passphrase(&plaintext, &request.passphrase, &salt)
-            .map_err(|_| ApiError::internal("Could not encrypt the exported passwords"))?;
+        let encrypted = fernet.encrypt(plaintext.as_bytes());
         sessions.push(ExportedSession {
             source_id: session.id,
             name: session.name,
@@ -205,6 +201,12 @@ pub async fn import_config(
         ));
     };
 
+    let passphrase_for_key = passphrase.clone();
+    let fernet =
+        tokio::task::spawn_blocking(move || fernet_from_passphrase(&passphrase_for_key, &salt))
+            .await
+            .map_err(|error| ApiError::internal(error.to_string()))?
+            .map_err(|error| ApiError::internal(error.to_string()))?;
     let mut prepared: Vec<(Option<String>, SessionCreate)> = Vec::new();
     let mut skipped = 0usize;
     for entry in entries {
@@ -216,16 +218,18 @@ pub async fn import_config(
             skipped += 1;
             continue;
         };
-        let plaintext = match decrypt_with_passphrase(password_enc, &passphrase, &salt) {
-            Ok(plaintext) => plaintext,
-            Err(crate::crypto::CryptoError::Passphrase) => {
+        let plaintext = match fernet.decrypt(password_enc) {
+            Ok(plaintext) => match String::from_utf8(plaintext) {
+                Ok(plaintext) => zeroize::Zeroizing::new(plaintext),
+                Err(_) => {
+                    skipped += 1;
+                    continue;
+                }
+            },
+            Err(_) => {
                 return Err(ApiError::bad_request(
                     "Wrong passphrase — could not decrypt passwords",
                 ));
-            }
-            Err(_) => {
-                skipped += 1;
-                continue;
             }
         };
         let source_id = entry
