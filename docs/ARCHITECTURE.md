@@ -35,11 +35,14 @@ metadata file and the MySQL servers users connect to.
    and takes a lease from that session's pool.
 5. The global semaphore caps leased MySQL connections at
    `LAGUN_DB_GLOBAL_CONNECTION_LIMIT`. Each pool caps itself at
-   `LAGUN_DB_POOL_MAX_SIZE`.
+   `LAGUN_DB_POOL_MAX_SIZE`. A reused connection is pinged once per
+   health-check interval and replaced once if the ping fails.
 6. The statement runs under a deadline. Results are serialized to JSON or
    streamed to the client.
 7. The lease returns to the pool. mysql_async resets the connection, which
-   rolls back an open transaction and restores autocommit. A timed-out
+   rolls back an open transaction and restores autocommit. The query handler
+   reads the server's final OK status packet to detect an open transaction or
+   autocommit off, rather than guessing from the SQL prefix. A timed-out
    connection is killed with `KILL QUERY` and closed instead of returned.
 
 ## Concurrency invariants
@@ -48,13 +51,23 @@ metadata file and the MySQL servers users connect to.
 - The only global async lock on the connection path is the per-session pool
   creation lock. Pool lookup uses `DashMap`.
 - A query registry entry is inserted before the lease is acquired and removed
-  by a drop guard. Duplicate execution ids are rejected with HTTP 409.
+  by a drop guard. Duplicate execution ids are rejected with HTTP 409. A
+  cancellation wakes a request that is still queued for a connection, so the
+  user does not wait for the checkout timeout.
 - The export semaphore is held for the entire response body, including a slow
   client. A full queue returns 503 with `Retry-After`.
 - Import uploads are staged in a temporary file. CSV batches are bounded by
   `LAGUN_IMPORT_MAX_BATCH_BYTES`; a dump is split before execution.
 - Audit writes go to a bounded channel. A full queue drops records and logs,
   so auditing never blocks or fails a data request.
+
+## Multiple result sets
+
+The sequential script endpoint executes every statement through
+`run_query_sets`, which drains intermediate OK packets and returns every result
+set with its own index. A statement that returns no rows keeps its affected-row
+and last-insert metadata. The regular query endpoint keeps its historical
+single-result response.
 
 ## Cancellation and deadlines
 

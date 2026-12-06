@@ -24,6 +24,7 @@ pub struct RegisteredQuery {
     pub kind: String,
     thread_id: Mutex<Option<u32>>,
     cancelled: AtomicBool,
+    notify: tokio::sync::Notify,
 }
 
 impl RegisteredQuery {
@@ -34,7 +35,17 @@ impl RegisteredQuery {
 
     pub fn cancel_flag(&self) -> bool {
         self.cancelled.store(true, Ordering::Release);
+        self.notify.notify_one();
         self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Resolves when this execution is cancelled, including cancellation while
+    /// the request is still queued for a pooled connection.
+    pub async fn wait_cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        self.notify.notified().await;
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -103,6 +114,7 @@ impl QueryRegistry {
             kind: kind.to_string(),
             thread_id: Mutex::new(None),
             cancelled: AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
         });
         match self.entries.entry(key.clone()) {
             dashmap::mapref::entry::Entry::Occupied(_) => Err(()),

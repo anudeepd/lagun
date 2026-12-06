@@ -102,15 +102,27 @@ pub async fn execute_query(
     };
     let started = Instant::now();
     let pool_wait_started = Instant::now();
-    let mut lease = match state
+    let acquire = state
         .pools
-        .acquire(&session_id, identity.username.as_deref())
-        .await
-    {
-        Ok(lease) => lease,
-        Err(error) => {
-            return Err(error.into());
+        .acquire(&session_id, identity.username.as_deref());
+    tokio::pin!(acquire);
+    let mut lease = tokio::select! {
+        biased;
+        _ = active.wait_cancelled() => {
+            return Ok(Json(query_error(
+                "Query cancelled",
+                &request,
+                QueryTimings {
+                    pool_wait_ms: elapsed_ms(pool_wait_started),
+                    total_ms: round2(started.elapsed().as_secs_f64() * 1000.0),
+                    ..QueryTimings::default()
+                },
+            )));
         }
+        result = &mut acquire => match result {
+            Ok(lease) => lease,
+            Err(error) => return Err(error.into()),
+        },
     };
     let pool_wait_ms = elapsed_ms(pool_wait_started);
     if active.set_thread(lease.thread_id()) || active.is_cancelled() {
@@ -205,7 +217,7 @@ pub async fn execute_query(
         total_ms,
         metadata_ms: None,
     };
-    if leaves_transaction_open(&sql) {
+    if transaction_left_open(&mut lease, &sql) {
         return Ok(Json(QueryResult {
             columns: Vec::new(),
             rows: Vec::new(),
@@ -486,6 +498,15 @@ fn validate_request(request: &QueryRequest, max_rows: u64) -> Result<(), ApiErro
         ));
     }
     Ok(())
+}
+
+fn transaction_left_open(lease: &mut crate::db::pool::Lease, sql: &str) -> bool {
+    if let Some(packet) = lease.conn().last_ok_packet() {
+        let flags = packet.status_flags();
+        return flags.contains(mysql_async::consts::StatusFlags::SERVER_STATUS_IN_TRANS)
+            || !flags.contains(mysql_async::consts::StatusFlags::SERVER_STATUS_AUTOCOMMIT);
+    }
+    leaves_transaction_open(sql)
 }
 
 fn leaves_transaction_open(sql: &str) -> bool {

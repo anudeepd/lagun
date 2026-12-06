@@ -9,7 +9,7 @@ use axum::extract::{Extension, Path, State};
 use serde_json::Value;
 
 use crate::auth::Identity;
-use crate::db::exec::{ExecFailure, run_query, run_statement};
+use crate::db::exec::{ExecFailure, run_query, run_query_sets, run_statement};
 use crate::db::pool::Lease;
 use crate::error::ApiError;
 use crate::models::{
@@ -570,37 +570,65 @@ pub async fn execute_sequential(
         let sql = crate::sql::add_row_limit(statement, limit).unwrap_or_else(|| statement.clone());
         let statement_started = Instant::now();
         let remaining = deadline.saturating_duration_since(Instant::now());
-        match run_query(
+        let result_sets = run_query_sets(
             &mut lease,
             &sql,
             state.config.query_max_result_rows,
             remaining,
         )
-        .await
-        {
-            Ok(outcome) => {
+        .await;
+        match result_sets {
+            Ok(outcomes) => {
                 executed += 1;
-                let row_count = outcome
-                    .affected_rows
-                    .map(|value| value.max(0) as usize)
-                    .unwrap_or(outcome.rows.len());
-                results.push(SequentialScriptResultSet {
-                    statement_index: index,
-                    result_set_index: 0,
-                    sql: statement.clone(),
-                    result: QueryResult {
-                        columns: outcome.columns,
-                        rows: outcome.rows,
-                        row_count,
-                        exec_time_ms: round2(statement_started.elapsed().as_secs_f64() * 1000.0),
-                        error: None,
-                        affected_rows: outcome.affected_rows,
-                        insert_id: outcome.insert_id,
-                        truncated: outcome.truncated,
-                        execution_id: Some(format!("{}-{index}-0", request.execution_id)),
-                        timings: None,
-                    },
-                });
+                if outcomes.is_empty() {
+                    results.push(SequentialScriptResultSet {
+                        statement_index: index,
+                        result_set_index: 0,
+                        sql: statement.clone(),
+                        result: QueryResult {
+                            columns: Vec::new(),
+                            rows: Vec::new(),
+                            row_count: 0,
+                            exec_time_ms: round2(
+                                statement_started.elapsed().as_secs_f64() * 1000.0,
+                            ),
+                            error: None,
+                            affected_rows: None,
+                            insert_id: None,
+                            truncated: false,
+                            execution_id: Some(format!("{}-{index}-0", request.execution_id)),
+                            timings: None,
+                        },
+                    });
+                }
+                for (result_set_index, outcome) in outcomes.into_iter().enumerate() {
+                    let row_count = outcome
+                        .affected_rows
+                        .map(|value| value.max(0) as usize)
+                        .unwrap_or(outcome.rows.len());
+                    results.push(SequentialScriptResultSet {
+                        statement_index: index,
+                        result_set_index,
+                        sql: statement.clone(),
+                        result: QueryResult {
+                            columns: outcome.columns,
+                            rows: outcome.rows,
+                            row_count,
+                            exec_time_ms: round2(
+                                statement_started.elapsed().as_secs_f64() * 1000.0,
+                            ),
+                            error: None,
+                            affected_rows: outcome.affected_rows,
+                            insert_id: outcome.insert_id,
+                            truncated: outcome.truncated,
+                            execution_id: Some(format!(
+                                "{}-{index}-{result_set_index}",
+                                request.execution_id
+                            )),
+                            timings: None,
+                        },
+                    });
+                }
             }
             Err(error) => {
                 failed_index = Some(index);
@@ -628,6 +656,20 @@ pub async fn execute_sequential(
                 });
                 break;
             }
+        }
+    }
+    if !timed_out
+        && error_message.is_none()
+        && let Some(packet) = lease.conn().last_ok_packet()
+    {
+        let flags = packet.status_flags();
+        if flags.contains(mysql_async::consts::StatusFlags::SERVER_STATUS_IN_TRANS)
+            || !flags.contains(mysql_async::consts::StatusFlags::SERVER_STATUS_AUTOCOMMIT)
+        {
+            error_message = Some(
+                "The script ended with a transaction open or autocommit off, so its uncommitted statements were rolled back. Add COMMIT or leave autocommit on."
+                    .to_string(),
+            );
         }
     }
     if timed_out {

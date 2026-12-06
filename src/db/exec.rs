@@ -47,6 +47,114 @@ pub async fn set_database(lease: &mut Lease, database: &str) -> Result<(), ExecF
         .map_err(|error| ExecFailure::Mysql(format_mysql_error(&error)))
 }
 
+/// Execute a statement and return every result set it produces.
+///
+/// MySQL returns several sets for `CALL` and for dynamic `EXECUTE`. Column-less
+/// result sets carry the affected-row metadata that a write needs, so they are
+/// kept when the statement returns no rows at all. The sequential script
+/// endpoint uses this to show each set in its own result tab; the normal query
+/// endpoint keeps its historical single-set response.
+pub async fn run_query_sets(
+    lease: &mut Lease,
+    sql: &str,
+    max_rows: u64,
+    max_runtime: Duration,
+) -> Result<Vec<ExecOutcome>, ExecFailure> {
+    let started = Instant::now();
+    let conn = lease.conn();
+    let result = tokio::time::timeout(max_runtime, async {
+        let mut query_result = conn
+            .query_iter(sql)
+            .await
+            .map_err(|error| ExecFailure::Mysql(format_mysql_error(&error)))?;
+        let mut outcomes = Vec::new();
+        let mut empty_outcome: Option<ExecOutcome> = None;
+        loop {
+            if query_result.columns_ref().is_empty() {
+                // A column-less OK set: a write, or an intermediate packet in a
+                // CALL. Keep the metadata only when the statement has no rows;
+                // otherwise the row sets are what the user wants to see.
+                let affected = query_result.affected_rows() as i64;
+                let insert = query_result.last_insert_id().map(|value| value as i64);
+                let execute_ms = elapsed_ms(started);
+                if outcomes.is_empty() {
+                    empty_outcome = Some(ExecOutcome {
+                        columns: Vec::new(),
+                        rows: Vec::new(),
+                        affected_rows: Some(affected),
+                        insert_id: insert,
+                        execute_ms,
+                        ..ExecOutcome::default()
+                    });
+                }
+                if query_result.is_empty() {
+                    break;
+                }
+                // Draining it advances the result cursor to the next set.
+                let _: Vec<mysql_async::Row> = query_result
+                    .collect()
+                    .await
+                    .map_err(|error| ExecFailure::Mysql(format_mysql_error(&error)))?;
+                continue;
+            }
+            let columns = columns_to_names(query_result.columns_ref());
+            let execute_ms = elapsed_ms(started);
+            let mut rows = Vec::new();
+            let mut truncated = false;
+            let fetch_started = Instant::now();
+            while let Some(row) = query_result
+                .next()
+                .await
+                .map_err(|error| ExecFailure::Mysql(format_mysql_error(&error)))?
+            {
+                if rows.len() as u64 >= max_rows {
+                    truncated = true;
+                    break;
+                }
+                rows.push(serialize_row(&row));
+            }
+            let fetch_ms = elapsed_ms(fetch_started);
+            outcomes.push(ExecOutcome {
+                columns,
+                rows,
+                affected_rows: None,
+                insert_id: None,
+                truncated,
+                execute_ms,
+                fetch_ms,
+                value_serialize_ms: fetch_ms,
+                ..ExecOutcome::default()
+            });
+            if truncated {
+                // Leave the rest of the server response in a known state before
+                // the pool resets the connection.
+                query_result
+                    .drop_result()
+                    .await
+                    .map_err(|error| ExecFailure::Mysql(format_mysql_error(&error)))?;
+                break;
+            }
+            if query_result.is_empty() {
+                break;
+            }
+        }
+        Ok((outcomes, empty_outcome))
+    })
+    .await;
+    match result {
+        Ok(Ok((mut outcomes, empty_outcome))) => {
+            if outcomes.is_empty()
+                && let Some(outcome) = empty_outcome
+            {
+                outcomes.push(outcome);
+            }
+            Ok(outcomes)
+        }
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err(ExecFailure::Timeout),
+    }
+}
+
 pub async fn run_query(
     lease: &mut Lease,
     sql: &str,

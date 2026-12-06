@@ -19,6 +19,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Explicit multi-statement rejection.** `POST /query` rejects a body with
   more than one statement instead of silently running only the first. The SPA
   already splits scripts before sending them.
+- **Connection recovery.** A reused MySQL connection is pinged once per
+  health-check interval and replaced once before a request fails.
+- **Query execution hardening.** Sequential scripts now return every result set
+  from `CALL` and dynamic `EXECUTE`, cancellation works while a query is queued
+  for a pooled connection, and transaction state comes from the server status
+  packet instead of a SQL prefix guess. The editor splitter now honours
+  `DELIMITER` procedure bodies the same way the backend does.
 - **Measured performance.** On an Apple M6 with local MariaDB, idle memory fell
   from 68 MB to 14.6 MB, `/sessions` throughput rose from 2.3k to 66k req/s,
   `SELECT 1` from 1.5k to 51k req/s, and a 22 MB export from 0.50 s to 0.08 s.

@@ -78,6 +78,7 @@ mod tests {
             pool_idle: Duration::from_secs(900),
             pool_reap_interval: Duration::from_secs(60),
             pool_close_grace: Duration::from_secs(5),
+            db_healthcheck_interval: Duration::from_secs(30),
             query_max_runtime: Duration::from_secs(30),
             query_max_result_rows: 1_000_000,
             export_max_runtime: Duration::from_secs(300),

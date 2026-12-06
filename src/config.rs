@@ -32,6 +32,17 @@ fn env_positive_int(name: &str, default: i64) -> i64 {
     }
 }
 
+fn env_nonnegative_f64(name: &str, default: f64) -> f64 {
+    match env_raw(name).map(|value| value.trim().parse::<f64>()) {
+        Some(Ok(value)) if value.is_finite() && value >= 0.0 => value,
+        Some(_) => {
+            warn!(variable = name, "invalid number; using the default");
+            default
+        }
+        None => default,
+    }
+}
+
 fn env_positive_f64(name: &str, default: f64) -> f64 {
     match env_raw(name).map(|value| value.trim().parse::<f64>()) {
         Some(Ok(value)) if value.is_finite() && value > 0.0 => value,
@@ -87,6 +98,7 @@ pub struct Config {
     pub pool_idle: Duration,
     pub pool_reap_interval: Duration,
     pub pool_close_grace: Duration,
+    pub db_healthcheck_interval: Duration,
 
     pub query_max_runtime: Duration,
     pub query_max_result_rows: u64,
@@ -246,6 +258,10 @@ impl Config {
             pool_close_grace: Duration::from_secs_f64(env_positive_f64(
                 "LAGUN_DB_POOL_CLOSE_GRACE_SECONDS",
                 5.0,
+            )),
+            db_healthcheck_interval: Duration::from_secs_f64(env_nonnegative_f64(
+                "LAGUN_DB_HEALTHCHECK_SECONDS",
+                30.0,
             )),
             query_max_runtime: Duration::from_secs_f64(env_positive_f64(
                 "LAGUN_QUERY_MAX_RUNTIME_SECONDS",

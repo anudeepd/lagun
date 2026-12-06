@@ -8,7 +8,7 @@ const TARGET_VERBS: [&str; 10] = [
     "INSERT", "UPDATE", "DELETE", "REPLACE", "MERGE", "CREATE", "DROP", "ALTER", "TRUNCATE",
     "RENAME",
 ];
-const TABLE_REF_KEYWORDS: [&str; 17] = [
+const TABLE_REF_KEYWORDS: [&str; 19] = [
     "FROM",
     "JOIN",
     "FROM",
@@ -26,6 +26,8 @@ const TABLE_REF_KEYWORDS: [&str; 17] = [
     "LOCK",
     "LOAD",
     "ON",
+    "LIKE",
+    "REFERENCES",
 ];
 const INDEX_STATEMENT_WORDS: [&str; 2] = ["DROP", "CREATE"];
 const EXEMPT_SCHEMAS: [&str; 3] = ["information_schema", "performance_schema", "sys"];
@@ -872,6 +874,12 @@ mod tests {
         let schemas = referenced_schemas("SELECT other_db.f(1)");
         assert!(schemas.contains("other_db"), "{schemas:?}");
         let schemas = referenced_schemas("DROP VIEW IF EXISTS other_db.v");
+        assert!(schemas.contains("other_db"), "{schemas:?}");
+        let schemas = referenced_schemas("CREATE TABLE t LIKE other_db.source");
+        assert!(schemas.contains("other_db"), "{schemas:?}");
+        let schemas = referenced_schemas(
+            "CREATE TABLE t (id INT, FOREIGN KEY (id) REFERENCES other_db.source(id))",
+        );
         assert!(schemas.contains("other_db"), "{schemas:?}");
         let schemas = referenced_schemas("SELECT 1--(SELECT COUNT(*) FROM other_db.users)");
         assert!(schemas.contains("other_db"), "{schemas:?}");

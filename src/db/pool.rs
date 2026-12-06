@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dashmap::DashMap;
 use mysql_async::prelude::Queryable;
@@ -95,6 +95,7 @@ pub struct ManagedPool {
     pool: Pool,
     active: AtomicUsize,
     active_ids: Mutex<HashSet<u32>>,
+    verified: Mutex<std::collections::HashMap<u32, Instant>>,
     last_used_millis: AtomicU64,
     closing: AtomicBool,
 }
@@ -265,6 +266,7 @@ impl PoolRegistry {
             pool: Pool::new(opts),
             active: AtomicUsize::new(0),
             active_ids: Mutex::new(HashSet::new()),
+            verified: Mutex::new(std::collections::HashMap::new()),
             last_used_millis: AtomicU64::new(now_millis()),
             closing: AtomicBool::new(false),
         });
@@ -288,18 +290,7 @@ impl PoolRegistry {
         .await
         .map_err(|_| AcquireError::Capacity)?
         .map_err(|_| AcquireError::Capacity)?;
-        let conn = tokio::time::timeout(self.config.acquire_timeout, pool.pool.get_conn())
-            .await
-            .map_err(|_| AcquireError::Capacity)?
-            .map_err(|error| {
-                AcquireError::Connection(DatabaseConnectionError {
-                    session_name: pool.name().to_string(),
-                    host: pool.host().to_string(),
-                    port: pool.port(),
-                    username: pool.username().to_string(),
-                    cause: error.to_string(),
-                })
-            })?;
+        let conn = self.checkout(&pool).await?;
         let thread_id = conn.id();
         pool.active.fetch_add(1, Ordering::Relaxed);
         pool.active_ids.lock().insert(thread_id);
@@ -310,6 +301,74 @@ impl PoolRegistry {
             thread_id,
             _permit: permit,
         })
+    }
+
+    async fn checkout(&self, pool: &ManagedPool) -> Result<Conn, AcquireError> {
+        let mut conn = self.checkout_once(pool).await?;
+        if !self.connection_verified(pool, &mut conn).await {
+            let _ = conn.disconnect().await;
+            conn = self.checkout_once(pool).await?;
+            if !self.connection_verified(pool, &mut conn).await {
+                let _ = conn.disconnect().await;
+                return Err(AcquireError::Connection(DatabaseConnectionError {
+                    session_name: pool.name().to_string(),
+                    host: pool.host().to_string(),
+                    port: pool.port(),
+                    username: pool.username().to_string(),
+                    cause: "The server closed the pooled connection".to_string(),
+                }));
+            }
+        }
+        Ok(conn)
+    }
+
+    async fn checkout_once(&self, pool: &ManagedPool) -> Result<Conn, DatabaseConnectionError> {
+        tokio::time::timeout(self.config.acquire_timeout, pool.pool.get_conn())
+            .await
+            .map_err(|_| DatabaseConnectionError {
+                session_name: pool.name().to_string(),
+                host: pool.host().to_string(),
+                port: pool.port(),
+                username: pool.username().to_string(),
+                cause: "Timed out waiting for a pooled connection".to_string(),
+            })?
+            .map_err(|error| DatabaseConnectionError {
+                session_name: pool.name().to_string(),
+                host: pool.host().to_string(),
+                port: pool.port(),
+                username: pool.username().to_string(),
+                cause: error.to_string(),
+            })
+    }
+
+    /// Ping a reused connection at most once per health-check interval. A
+    /// stale connection then fails once, is discarded, and a fresh one is
+    /// retried before the request is failed.
+    async fn connection_verified(&self, pool: &ManagedPool, conn: &mut Conn) -> bool {
+        let interval = self.config.db_healthcheck_interval;
+        if interval.is_zero() {
+            return true;
+        }
+        let id = conn.id();
+        let recent = {
+            let verified = pool.verified.lock();
+            verified
+                .get(&id)
+                .is_some_and(|verified_at| verified_at.elapsed() < interval)
+        };
+        if recent {
+            return true;
+        }
+        let result = tokio::time::timeout(self.config.acquire_timeout, conn.ping()).await;
+        if matches!(result, Ok(Ok(()))) {
+            let mut verified = pool.verified.lock();
+            let horizon = interval.saturating_mul(4);
+            verified.retain(|_, verified_at| verified_at.elapsed() < horizon);
+            verified.insert(id, Instant::now());
+            true
+        } else {
+            false
+        }
     }
 
     /// Open a one-off connection with the saved credentials, used by probes and

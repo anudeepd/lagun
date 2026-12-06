@@ -90,6 +90,7 @@ resolved once and never change while the process runs.
 | `LAGUN_DB_POOL_IDLE_SECONDS` | `900` | Close an unused pool after this long |
 | `LAGUN_DB_POOL_REAP_INTERVAL_SECONDS` | `60` | Idle-pool scan interval |
 | `LAGUN_DB_POOL_CLOSE_GRACE_SECONDS` | `5` | Grace before a pool is force-terminated |
+| `LAGUN_DB_HEALTHCHECK_SECONDS` | `30` | Ping a reused connection at most this often; `0` disables |
 | `LAGUN_QUERY_MAX_RUNTIME_SECONDS` | `30` | Deadline for one query |
 | `LAGUN_QUERY_MAX_RESULT_ROWS` | `1000000` | Hard result-set ceiling |
 | `LAGUN_EXPORT_MAX_RUNTIME_SECONDS` | `300` | Deadline for one streaming export |
@@ -236,7 +237,7 @@ cd frontend && npm run dev          # Vite on :5173, proxying /api to :8000
 
 ```bash
 cargo test                                  # 22 unit tests, no database needed
-cargo test --test integration -- --ignored  # 12 live API tests on real MariaDB
+cargo test --test integration -- --ignored  # 14 live API tests on real MariaDB
 make e2e                                    # 64 Playwright user journeys
 python3 tools/differential.py               # 32 API cases against a Python server
 ```

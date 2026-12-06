@@ -347,6 +347,13 @@ async fn concurrent_queries_do_not_share_connection_state() {
             .as_str()
             .is_some_and(|error| error.contains("reset"))
     );
+    let autocommit = server.query(&session, "SET autocommit = 0").await;
+    assert!(
+        autocommit["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("reset")),
+        "{autocommit}"
+    );
     let after = server.query(&session, "SELECT 7 AS value").await;
     assert!(after["error"].is_null(), "{after}");
     assert_eq!(after["rows"], json!([[7]]));
@@ -1102,6 +1109,102 @@ async fn bulk_and_sequential_scripts_commit_and_roll_back() {
     assert_eq!(sequential["result_sets"][0]["result"]["rows"], json!([[1]]));
     assert_eq!(sequential["result_sets"][1]["result"]["rows"], json!([[2]]));
 
+    let procedure_script = format!(
+        "DELIMITER $$\nCREATE PROCEDURE `{database}`.two_sets() BEGIN SELECT 1 AS a; SELECT 2 AS b; END$$\nDELIMITER ;\nCALL `{database}`.two_sets()"
+    );
+    let procedure = server
+        .client()
+        .post(format!(
+            "{}/api/v1/sessions/{session}/query/script/sequential",
+            server.base
+        ))
+        .json(&json!({"execution_id": "procedure-sets", "sql": procedure_script}))
+        .send()
+        .await
+        .expect("procedure sequential")
+        .json::<Value>()
+        .await
+        .expect("procedure sequential json");
+    assert_eq!(procedure["ok"], true, "{procedure}");
+    let sets = procedure["result_sets"].as_array().unwrap();
+    assert_eq!(sets.len(), 3, "{procedure}");
+    assert_eq!(sets[1]["result_set_index"], 0);
+    assert_eq!(sets[1]["result"]["rows"], json!([[1]]));
+    assert_eq!(sets[2]["result_set_index"], 1);
+    assert_eq!(sets[2]["result"]["rows"], json!([[2]]));
+
+    let write_script = format!(
+        "SET @lagun_marker = 1; INSERT INTO `{database}`.items (id, name) VALUES (2, 'second')"
+    );
+    let written = server
+        .client()
+        .post(format!(
+            "{}/api/v1/sessions/{session}/query/script/sequential",
+            server.base
+        ))
+        .json(&json!({"execution_id": "sequential-write", "sql": write_script}))
+        .send()
+        .await
+        .expect("sequential write")
+        .json::<Value>()
+        .await
+        .expect("sequential write json");
+    assert_eq!(written["ok"], true, "{written}");
+    let sets = written["result_sets"].as_array().unwrap();
+    assert_eq!(sets.len(), 2, "{written}");
+    assert_eq!(sets[1]["result"]["affected_rows"], 1, "{written}");
+    assert_eq!(sets[1]["result"]["row_count"], 1, "{written}");
+    assert!(
+        sets[1]["result"]
+            .get("rows")
+            .is_some_and(|rows| rows == &json!([])),
+        "{written}"
+    );
+    let inserted = server
+        .query(
+            &session,
+            &format!("SELECT name FROM `{database}`.items WHERE id = 2"),
+        )
+        .await;
+    assert_eq!(inserted["rows"], json!([["second"]]));
+
+    let procedure_write = format!(
+        "DELIMITER $$
+CREATE PROCEDURE `{database}`.add_item() BEGIN INSERT INTO `{database}`.items (id, name) VALUES (3, 'third'); END$$
+DELIMITER ;
+CALL `{database}`.add_item()"
+    );
+    let procedure_write = server
+        .client()
+        .post(format!(
+            "{}/api/v1/sessions/{session}/query/script/sequential",
+            server.base
+        ))
+        .json(&json!({
+            "execution_id": "procedure-write",
+            "sql": procedure_write
+        }))
+        .send()
+        .await
+        .expect("procedure write")
+        .json::<Value>()
+        .await
+        .expect("procedure write json");
+    assert_eq!(procedure_write["ok"], true, "{procedure_write}");
+    let sets = procedure_write["result_sets"].as_array().unwrap();
+    assert_eq!(sets.len(), 2, "{procedure_write}");
+    assert!(
+        sets[1]["result"].get("affected_rows").is_some(),
+        "{procedure_write}"
+    );
+    let stored = server
+        .query(
+            &session,
+            &format!("SELECT name FROM `{database}`.items WHERE id = 3"),
+        )
+        .await;
+    assert_eq!(stored["rows"], json!([["third"]]));
+
     server
         .execute(&session, &format!("DROP DATABASE `{database}`"))
         .await;
@@ -1406,6 +1509,104 @@ async fn session_lifecycle_probe_and_static_shell() {
         .await
         .expect("api 404");
     assert_eq!(api_404.status(), 404);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires MariaDB on 127.0.0.1:3307"]
+async fn a_killed_pooled_connection_is_replaced_before_the_request_fails() {
+    require_mysql();
+    let server =
+        TestServer::start_with(None, &[], None, &[("LAGUN_DB_HEALTHCHECK_SECONDS", "0.01")]).await;
+    let first = server.create_session("dev").await;
+    let second = server.create_session("dev").await;
+    let id = server.query(&first, "SELECT CONNECTION_ID()").await["rows"][0][0]
+        .as_i64()
+        .expect("connection id");
+    server
+        .execute(&second, &format!("KILL CONNECTION {id}"))
+        .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let recovered = server.query(&first, "SELECT 9 AS value").await;
+    assert!(recovered["error"].is_null(), "{recovered}");
+    assert_eq!(recovered["rows"], json!([[9]]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires MariaDB on 127.0.0.1:3307"]
+async fn cancelling_a_queued_query_returns_without_waiting_for_the_pool() {
+    require_mysql();
+    let server = TestServer::start_with(None, &[], None, &[("LAGUN_DB_POOL_MAX_SIZE", "1")]).await;
+    let session = server.create_session("dev").await;
+    let client = server.client();
+    let url = format!("{}/api/v1/sessions/{session}/query", server.base);
+
+    let long = tokio::spawn({
+        let client = client.clone();
+        let url = url.clone();
+        async move {
+            client
+                .post(url)
+                .json(&json!({"sql": "SELECT SLEEP(4)", "execution_id": "holds-pool"}))
+                .send()
+                .await
+                .expect("long query")
+                .json::<Value>()
+                .await
+                .expect("long json")
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let queued = tokio::spawn({
+        let client = client.clone();
+        let url = url.clone();
+        async move {
+            let started = std::time::Instant::now();
+            let body = client
+                .post(url)
+                .json(&json!({"sql": "SELECT 1", "execution_id": "queued-cancel"}))
+                .send()
+                .await
+                .expect("queued query")
+                .json::<Value>()
+                .await
+                .expect("queued json");
+            (started.elapsed(), body)
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let kill = client
+        .delete(format!(
+            "{}/api/v1/sessions/{session}/query/queued-cancel",
+            server.base
+        ))
+        .send()
+        .await
+        .expect("cancel queued")
+        .json::<Value>()
+        .await
+        .expect("cancel queued json");
+    assert_eq!(kill["ok"], true);
+
+    let (elapsed, body) = queued.await.expect("join queued");
+    assert_eq!(body["error"], "Query cancelled", "{body}");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "queued cancellation took {elapsed:?}"
+    );
+
+    let _ = client
+        .delete(format!(
+            "{}/api/v1/sessions/{session}/query/holds-pool",
+            server.base
+        ))
+        .send()
+        .await;
+    let _ = long.await.expect("join long");
+    let after = server.query(&session, "SELECT 5 AS value").await;
+    assert!(after["error"].is_null(), "{after}");
+    assert_eq!(after["rows"], json!([[5]]));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
