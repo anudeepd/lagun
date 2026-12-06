@@ -59,8 +59,8 @@ pub async fn export_config(
     let passphrase = request.passphrase.clone();
     let fernet = tokio::task::spawn_blocking(move || fernet_from_passphrase(&passphrase, &salt))
         .await
-        .map_err(|error| ApiError::internal(error.to_string()))?
-        .map_err(|error| ApiError::internal(error.to_string()))?;
+        .expect("passphrase key task")
+        .expect("derived passphrase key is valid");
     let mut sessions = Vec::with_capacity(raw.len());
     for session in raw {
         let plaintext = state
@@ -90,8 +90,7 @@ pub async fn export_config(
         kdf_iterations: KDF_ITERATIONS,
         sessions,
     };
-    let body = serde_json::to_vec_pretty(&export)
-        .map_err(|error| ApiError::internal(error.to_string()))?;
+    let body = serde_json::to_vec_pretty(&export).expect("config export serializes");
     let timestamp = Utc::now().format("%Y%m%d_%H%M%S");
     let filename = format!("lagun_sessions_{timestamp}.json");
     let mut response = Body::from(body).into_response();
@@ -204,8 +203,8 @@ pub async fn import_config(
     let fernet =
         tokio::task::spawn_blocking(move || fernet_from_passphrase(&passphrase_for_key, &salt))
             .await
-            .map_err(|error| ApiError::internal(error.to_string()))?
-            .map_err(|error| ApiError::internal(error.to_string()))?;
+            .expect("passphrase key task")
+            .expect("derived passphrase key is valid");
     let mut prepared: Vec<(Option<String>, SessionCreate)> = Vec::new();
     let mut skipped = 0usize;
     for entry in entries {

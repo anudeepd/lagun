@@ -356,6 +356,12 @@ impl LdapPolicyStore {
                 PolicyError::Unavailable("LDAP configuration could not be replaced safely".into())
             })?;
         }
+        #[cfg(feature = "test-faults")]
+        if let Ok(millis) = std::env::var("LAGUN_TEST_POLICY_RENAME_DELAY_MS")
+            && let Ok(millis) = millis.parse::<u64>()
+        {
+            std::thread::sleep(std::time::Duration::from_millis(millis));
+        }
         std::fs::rename(&temp, path).map_err(|_| {
             let _ = std::fs::remove_file(&temp);
             PolicyError::Unavailable("LDAP configuration could not be replaced safely".into())
@@ -760,6 +766,28 @@ mod tests {
         let result = store.mutate("bob", true, None);
         assert!(matches!(result, Err(PolicyError::Unavailable(_))));
         std::fs::remove_dir(&temp).unwrap();
+    }
+
+    #[cfg(all(unix, feature = "test-faults"))]
+    #[test]
+    fn rename_races_report_unavailable() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("ldapgate.yaml");
+        write_config(&path, "ldap:\n  allowed_users:\n    - alice\n");
+        let store = LdapPolicyStore::new(Some(path));
+        unsafe { std::env::set_var("LAGUN_TEST_POLICY_RENAME_DELAY_MS", "300") };
+        let race_directory = directory.path().to_path_buf();
+        let racer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::fs::set_permissions(&race_directory, std::fs::Permissions::from_mode(0o555))
+                .unwrap();
+        });
+        let result = store.mutate("bob", true, None);
+        racer.join().unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        unsafe { std::env::remove_var("LAGUN_TEST_POLICY_RENAME_DELAY_MS") };
+        assert!(matches!(result, Err(PolicyError::Unavailable(_))));
     }
 
     #[cfg(unix)]

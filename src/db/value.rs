@@ -276,6 +276,20 @@ mod tests {
         assert_eq!(decode_hex_literal("plain"), None);
     }
 
+    #[test]
+    fn row_to_json_treats_a_taken_value_as_null() {
+        use std::sync::Arc;
+
+        use mysql_common::row::new_row_raw;
+
+        let columns = vec![
+            Column::new(ColumnType::MYSQL_TYPE_LONG).with_name(b"a"),
+            Column::new(ColumnType::MYSQL_TYPE_LONG).with_name(b"b"),
+        ];
+        let row = new_row_raw(vec![None, Some(Value::Int(2))], Arc::from(columns));
+        assert_eq!(row_to_json(&row), vec![Json::Null, Json::Number(2.into())]);
+    }
+
     fn column(kind: ColumnType) -> Column {
         Column::new(kind)
     }

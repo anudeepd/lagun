@@ -72,8 +72,7 @@ impl Literal {
             Self::Null => "NULL".to_string(),
             Self::Bool(value) => if *value { "1" } else { "0" }.to_string(),
             Self::Number(value) => value.to_string(),
-            Self::Text(value) => crate::db::util::escape_json_value(&Value::String(value.clone()))
-                .unwrap_or_else(|_| "''".to_string()),
+            Self::Text(value) => crate::db::util::escape_json_string(value),
             Self::Bytes(bytes) => {
                 let mut rendered = String::with_capacity(2 + bytes.len() * 2);
                 rendered.push_str("0x");
@@ -550,8 +549,12 @@ async fn column_data_types(
     )
     .await
     .map_err(|error| error.to_string())?;
+    Ok(column_types_from_rows(outcome.rows))
+}
+
+fn column_types_from_rows(rows: Vec<Vec<Value>>) -> HashMap<String, String> {
     let mut map = HashMap::new();
-    for row in outcome.rows {
+    for row in rows {
         if let (Some(name), Some(data_type)) = (
             row.first().and_then(Value::as_str),
             row.get(1).and_then(Value::as_str),
@@ -559,7 +562,7 @@ async fn column_data_types(
             map.insert(name.to_string(), data_type.to_lowercase());
         }
     }
-    Ok(map)
+    map
 }
 
 fn check_row_key(
@@ -785,5 +788,17 @@ mod tests {
         let other = RowOpError::Other("bad".into());
         assert_eq!(other.message(), "bad");
         assert!(!other.timed_out());
+    }
+
+    #[test]
+    fn column_type_rows_skip_incomplete_cells() {
+        let rows = vec![
+            vec![Value::Null, serde_json::json!("x")],
+            vec![serde_json::json!("a")],
+            vec![serde_json::json!("b"), serde_json::json!("VARCHAR")],
+        ];
+        let map = column_types_from_rows(rows);
+        assert_eq!(map.get("b").map(String::as_str), Some("varchar"));
+        assert!(!map.contains_key("a"));
     }
 }

@@ -163,12 +163,12 @@ async fn start_export(
         validate_raw_export_sql(sql, &session)?;
     }
 
+    // `validate_request` has already rejected every other value.
     let format = match request.format.as_str() {
         "insert" => Format::Insert,
-        "delete" => Format::Delete,
         "delete+insert" => Format::DeleteInsert,
         "csv" => Format::Csv,
-        other => return Err(ApiError::bad_request(format!("Unknown format: {other:?}"))),
+        _ => Format::Delete,
     };
 
     let permit = tokio::time::timeout(
@@ -304,7 +304,7 @@ async fn stream_on_lease(
 ) -> Result<(), ExportError> {
     let export_limit = state.config.export_max_runtime;
     let database = crate::db::util::quote_ident(&request.database)
-        .map_err(|error| ExportError::Other(error.to_string()))?;
+        .expect("export request validation accepts database identifiers");
     run_with_deadline(
         lease.conn().query_drop(format!("USE {database}")),
         deadline,
@@ -348,13 +348,13 @@ async fn stream_on_lease(
         format!(
             "{}.{}",
             crate::db::util::quote_ident(&request.database)
-                .map_err(|error| ExportError::Other(error.to_string()))?,
+                .expect("export request validation accepts database identifiers"),
             crate::db::util::quote_ident(table_name)
-                .map_err(|error| ExportError::Other(error.to_string()))?
+                .expect("export request validation accepts table identifiers")
         )
     } else {
         crate::db::util::quote_ident(table_name)
-            .map_err(|error| ExportError::Other(error.to_string()))?
+            .expect("export request validation accepts table identifiers")
     };
     let table_label = if request.include_schema {
         format!("{}.{}", request.database, table_name)
@@ -363,9 +363,11 @@ async fn stream_on_lease(
     };
     let columns_sql = kept_names
         .iter()
-        .map(|name| crate::db::util::quote_ident(name))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| ExportError::Other(error.to_string()))?
+        .map(|name| {
+            crate::db::util::quote_ident(name)
+                .expect("export request validation accepts column identifiers")
+        })
+        .collect::<Vec<_>>()
         .join(", ");
 
     let csv = CsvWriter::new(request);
@@ -410,7 +412,7 @@ async fn stream_on_lease(
                 .collect();
             buffer.push_str(&header.join(&csv.delimiter.to_string()));
             buffer.push_str(&csv.terminator);
-            flush_if_needed(&mut buffer, request, sender, &csv).await?;
+            flush_buffer(&mut buffer, request, sender, &csv).await?;
         }
     }
 
@@ -427,9 +429,11 @@ async fn stream_on_lease(
                 let values = kept
                     .iter()
                     .map(|index| {
-                        row.as_ref(*index)
-                            .map(|value| value_to_sql_literal(value, &query.columns_ref()[*index]))
-                            .unwrap_or_else(|| "NULL".to_string())
+                        value_to_sql_literal(
+                            row.as_ref(*index)
+                                .expect("export rows are never partially consumed"),
+                            &query.columns_ref()[*index],
+                        )
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
@@ -464,11 +468,11 @@ async fn stream_on_lease(
                     let values = kept
                         .iter()
                         .map(|index| {
-                            row.as_ref(*index)
-                                .map(|value| {
-                                    value_to_sql_literal(value, &query.columns_ref()[*index])
-                                })
-                                .unwrap_or_else(|| "NULL".to_string())
+                            value_to_sql_literal(
+                                row.as_ref(*index)
+                                    .expect("export rows are never partially consumed"),
+                                &query.columns_ref()[*index],
+                            )
                         })
                         .collect::<Vec<_>>()
                         .join(", ");
@@ -479,11 +483,11 @@ async fn stream_on_lease(
                     let values = kept
                         .iter()
                         .map(|index| {
-                            row.as_ref(*index)
-                                .map(|value| {
-                                    value_to_sql_literal(value, &query.columns_ref()[*index])
-                                })
-                                .unwrap_or_else(|| "NULL".to_string())
+                            value_to_sql_literal(
+                                row.as_ref(*index)
+                                    .expect("export rows are never partially consumed"),
+                                &query.columns_ref()[*index],
+                            )
                         })
                         .collect::<Vec<_>>()
                         .join(", ");
@@ -548,19 +552,6 @@ fn append_batch_insert(buffer: &mut String, table_sql: &str, columns_sql: &str, 
         buffer.push(')');
     }
     buffer.push_str(";\n");
-}
-
-async fn flush_if_needed(
-    buffer: &mut String,
-    request: &ExportRequest,
-    sender: &mpsc::Sender<Result<Bytes, std::io::Error>>,
-    csv: &CsvWriter,
-) -> Result<(), ExportError> {
-    if buffer.len() >= EXPORT_STREAM_CHARS {
-        flush_buffer(buffer, request, sender, csv).await
-    } else {
-        Ok(())
-    }
 }
 
 async fn flush_buffer(
@@ -630,9 +621,10 @@ async fn auto_increment_columns(
     request: &ExportRequest,
     deadline: Instant,
 ) -> Result<Vec<String>, ExportError> {
-    let Some(table) = &request.table else {
-        return Ok(Vec::new());
-    };
+    let table = request
+        .table
+        .as_ref()
+        .expect("auto-increment discovery requires a table");
     let sql = format!(
         "SELECT COLUMN_NAME FROM information_schema.COLUMNS \
          WHERE TABLE_SCHEMA={} AND TABLE_NAME={} AND EXTRA LIKE '%auto_increment%' \
@@ -656,9 +648,10 @@ async fn primary_key_columns(
     request: &ExportRequest,
     deadline: Instant,
 ) -> Result<Vec<String>, ExportError> {
-    let Some(table) = &request.table else {
-        return Ok(Vec::new());
-    };
+    let table = request
+        .table
+        .as_ref()
+        .expect("delete exports require a table");
     let sql = format!(
         "SELECT COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE \
          WHERE TABLE_SCHEMA={} AND TABLE_NAME={} AND CONSTRAINT_NAME='PRIMARY' \
@@ -689,16 +682,13 @@ fn where_clause(
     };
     let mut parts = Vec::new();
     for name in columns {
-        let Some(index) = all_columns.iter().position(|column| column == name) else {
-            continue;
-        };
-        let Some(value) = row.as_ref(index) else {
-            parts.push(format!(
-                "{} IS NULL",
-                crate::db::util::quote_ident(name).unwrap_or_default()
-            ));
-            continue;
-        };
+        let index = all_columns
+            .iter()
+            .position(|column| column == name)
+            .expect("export rows select every referenced column");
+        let value = row
+            .as_ref(index)
+            .expect("export rows are never partially consumed");
         let column = &row.columns_ref()[index];
         match value {
             MyValue::NULL => parts.push(format!(
@@ -939,7 +929,7 @@ fn build_select(request: &ExportRequest) -> Result<String, ApiError> {
                     Ok(format!(
                         "{quoted} = {}",
                         crate::db::util::escape_json_value(value)
-                            .map_err(|error| ApiError::bad_request(error.to_string()))?
+                            .expect("JSON primary-key values are escapable")
                     ))
                 })
                 .collect::<Result<Vec<_>, ApiError>>()?;
@@ -1388,5 +1378,13 @@ mod tests {
         assert_eq!(busy_export().status, StatusCode::SERVICE_UNAVAILABLE);
         let export_error = ExportError::Other("bad".into());
         assert!(format!("{export_error:?}").contains("Other"));
+    }
+
+    #[test]
+    fn csv_cells_render_null_and_zero_dates_as_empty() {
+        let column = mysql_async::Column::new(mysql_async::consts::ColumnType::MYSQL_TYPE_DATE);
+        assert_eq!(csv_cell(&MyValue::NULL, &column), "");
+        assert_eq!(csv_cell(&MyValue::Date(0, 1, 1, 0, 0, 0, 0), &column), "");
+        assert_eq!(csv_cell(&MyValue::Int(2), &column), "2");
     }
 }

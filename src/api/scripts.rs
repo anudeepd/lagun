@@ -331,6 +331,12 @@ pub async fn execute_script(
     }
 
     let deadline = started + state.config.bulk_max_runtime;
+    #[cfg(feature = "test-faults")]
+    if let Ok(millis) = std::env::var("LAGUN_TEST_SCRIPT_LOOP_DELAY_MS")
+        && let Ok(millis) = millis.parse::<u64>()
+    {
+        tokio::time::sleep(Duration::from_millis(millis)).await;
+    }
     let mut executed = 0usize;
     let mut affected = 0i64;
     let mut failed_index: Option<usize> = None;
@@ -940,9 +946,9 @@ fn validate_statements(statements: &[String], state: &AppState) -> ScriptQueryVa
                 ),
             );
         }
-        if let Some(count) = counts.get_mut(&kind) {
-            *count += 1;
-        }
+        *counts
+            .get_mut(&kind)
+            .expect("validated write kinds are pre-seeded") += 1;
     }
     ScriptQueryValidationResult {
         ok: true,
@@ -978,9 +984,8 @@ fn script_scope_error(
 ) -> Option<(usize, String, ScriptQueryError)> {
     let scope = scope?;
     for (index, statement) in statements.iter().enumerate() {
-        let Some((database, _)) = crate::sql::target_table(statement) else {
-            continue;
-        };
+        let (database, _) = crate::sql::target_table(statement)
+            .expect("validated write statements have a target table");
         let resolved = database.or_else(|| current_database.map(str::to_string));
         if let Some(resolved) = resolved
             && !scope.contains(&resolved)
@@ -1012,9 +1017,8 @@ async fn check_transactional_targets(
     let mut seen: std::collections::HashMap<(String, String), String> =
         std::collections::HashMap::new();
     for (index, statement) in statements.iter().enumerate() {
-        let Some((database, table)) = crate::sql::target_table(statement) else {
-            continue;
-        };
+        let (database, table) = crate::sql::target_table(statement)
+            .expect("validated write statements have a target table");
         let database = database
             .or_else(|| current_database.map(str::to_string))
             .unwrap_or_default();
@@ -1036,10 +1040,8 @@ async fn check_transactional_targets(
         } else {
             let sql = format!(
                 "SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA={} AND TABLE_NAME={}",
-                crate::db::util::escape_json_value(&Value::String(database.clone()))
-                    .unwrap_or_else(|_| "''".into()),
-                crate::db::util::escape_json_value(&Value::String(table.clone()))
-                    .unwrap_or_else(|_| "''".into())
+                crate::db::util::escape_json_string(&database),
+                crate::db::util::escape_json_string(&table)
             );
             let outcome = run_query(
                 lease,

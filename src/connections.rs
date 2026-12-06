@@ -75,10 +75,8 @@ pub async fn sync_connections_config(
             .filter(|name| !name.is_empty())
             .collect();
         if selected_databases.is_empty() {
-            tracing::warn!(
-                connection = %key,
-                "connections.yaml: connection has no selected_databases allowlist, so every non-system schema it can reach is available to its users"
-            );
+            const NO_ALLOWLIST: &str = "connections.yaml: connection has no selected_databases allowlist, so every non-system schema it can reach is available to its users";
+            tracing::warn!(connection = %key, message = NO_ALLOWLIST);
         }
         let password = std::env::var(&password_env)
             .map_err(|_| anyhow::anyhow!("environment variable {password_env:?} is not set"))?;

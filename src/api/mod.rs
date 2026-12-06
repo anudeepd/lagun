@@ -271,7 +271,11 @@ async fn healthz() -> Json<serde_json::Value> {
 }
 
 async fn readyz(State(state): State<Arc<AppState>>) -> Response {
-    if state.is_ready() {
+    ready_response(state.is_ready())
+}
+
+fn ready_response(ready: bool) -> Response {
+    if ready {
         Json(json!({ "status": "ready" })).into_response()
     } else {
         (
@@ -332,14 +336,18 @@ async fn static_handler(State(state): State<Arc<AppState>>, uri: axum::http::Uri
     }
 }
 
+fn static_asset(directory: &std::path::Path, path: &str) -> Option<Vec<u8>> {
+    let root = std::fs::canonicalize(directory).ok()?;
+    let candidate = std::fs::canonicalize(root.join(path)).ok()?;
+    if !candidate.starts_with(&root) || !candidate.is_file() {
+        return None;
+    }
+    std::fs::read(candidate).ok()
+}
+
 fn serve_asset(state: &AppState, path: &str, mime: &'static str, hashed: bool) -> Option<Response> {
     let body = if let Some(directory) = &state.config.static_dir {
-        let root = std::fs::canonicalize(directory).ok()?;
-        let candidate = std::fs::canonicalize(root.join(path)).ok()?;
-        if !candidate.starts_with(&root) || !candidate.is_file() {
-            return None;
-        }
-        std::fs::read(candidate).ok()?
+        static_asset(directory, path)?
     } else {
         Assets::get(path)?.data.into_owned()
     };
@@ -443,5 +451,25 @@ mod tests {
             Detail::Json(_) => panic!("expected text detail"),
         };
         assert_eq!(text, "text");
+    }
+
+    #[tokio::test]
+    async fn readiness_and_static_assets_cover_fallbacks() {
+        assert_eq!(ready_response(true).status(), StatusCode::OK);
+        assert_eq!(
+            ready_response(false).status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("static");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("index.html"), b"shell").unwrap();
+        std::fs::create_dir(root.join("subdir")).unwrap();
+        std::fs::write(directory.path().join("outside.txt"), b"outside").unwrap();
+        assert_eq!(static_asset(&root, "index.html"), Some(b"shell".to_vec()));
+        assert!(static_asset(&root, "missing.html").is_none());
+        assert!(static_asset(&root, "subdir").is_none());
+        assert!(static_asset(&root, "../outside.txt").is_none());
     }
 }

@@ -151,7 +151,7 @@ pub async fn analyze_table(
             .first()
             .and_then(|row| row.first())
             .and_then(|value| value.as_i64());
-        if !force && data_length.is_some_and(|length| length >= ANALYZE_SIZE_LIMIT) {
+        if !force && data_length.is_some_and(|length| length >= analyze_size_limit()) {
             false
         } else {
             let sql = format!(
@@ -453,6 +453,16 @@ fn parse_force(raw: Option<&str>) -> bool {
             .map(|(_, value)| matches!(value.to_lowercase().as_str(), "1" | "true" | "yes" | "on"))
     })
     .unwrap_or(false)
+}
+
+fn analyze_size_limit() -> i64 {
+    #[cfg(feature = "test-faults")]
+    if let Ok(value) = std::env::var("LAGUN_TEST_ANALYZE_SIZE_LIMIT")
+        && let Ok(value) = value.parse::<i64>()
+    {
+        return value;
+    }
+    ANALYZE_SIZE_LIMIT
 }
 
 #[cfg(test)]

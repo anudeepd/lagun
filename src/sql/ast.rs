@@ -51,9 +51,12 @@ impl SchemaVisitor {
         if name.0.len() < 2 {
             return;
         }
-        if let Some(part) = name.0.first().and_then(ObjectNamePart::as_ident) {
-            self.schemas.insert(part.value.clone());
-        }
+        self.schemas.extend(
+            name.0
+                .first()
+                .and_then(ObjectNamePart::as_ident)
+                .map(|part| part.value.clone()),
+        );
     }
 }
 

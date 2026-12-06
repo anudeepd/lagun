@@ -205,6 +205,23 @@ mod tests {
             escape_json_string("a\0b"),
             "CONVERT(0x610062 USING utf8mb4)"
         );
+        assert_eq!(
+            escape_json_string("C:\\x"),
+            "CONVERT(0x433a5c78 USING utf8mb4)"
+        );
+        assert_eq!(
+            escape_json_string("a\u{1a}b"),
+            "CONVERT(0x611a62 USING utf8mb4)"
+        );
+        assert_eq!(
+            escape_string("a\0b").unwrap(),
+            "CONVERT(0x610062 USING utf8mb4)"
+        );
+        assert_eq!(
+            escape_string("a\u{1a}b").unwrap(),
+            "CONVERT(0x611a62 USING utf8mb4)"
+        );
+        assert_eq!(escape_string("plain").unwrap(), "'plain'");
     }
 
     #[test]

@@ -261,10 +261,10 @@ fn csv_reader(
     Ok(builder.from_reader(reader))
 }
 
-fn preview_csv(config: &ImportConfig, staged: &NamedTempFile) -> Result<PreviewResult, ApiError> {
-    let mut reader = csv_reader(staged, config)?;
+fn sample_csv_records(
+    mut records: impl Iterator<Item = csv::Result<csv::StringRecord>>,
+) -> Result<Vec<Vec<String>>, ApiError> {
     let mut sampled: Vec<Vec<String>> = Vec::new();
-    let mut records = reader.records();
     for _ in 0..11 {
         match records.next() {
             Some(Ok(record)) => sampled.push(record.iter().map(str::to_string).collect()),
@@ -274,6 +274,12 @@ fn preview_csv(config: &ImportConfig, staged: &NamedTempFile) -> Result<PreviewR
             None => break,
         }
     }
+    Ok(sampled)
+}
+
+fn preview_csv(config: &ImportConfig, staged: &NamedTempFile) -> Result<PreviewResult, ApiError> {
+    let mut reader = csv_reader(staged, config)?;
+    let sampled = sample_csv_records(reader.records())?;
     if sampled.is_empty() {
         return Err(ApiError::bad_request("File is empty"));
     }
@@ -550,7 +556,7 @@ async fn import_csv_inner(
             }
             Err(ExecFailure::Mysql(message)) => return Err(ImportFailure::Other(message)),
             Err(ExecFailure::Cancelled) => {
-                unreachable!("imports do not register cancellable executions")
+                return Err(ImportFailure::Other("Import was cancelled".to_string()));
             }
         }
         if eof {
@@ -691,9 +697,7 @@ async fn import_dump(
         {
             Ok((affected, _)) => {
                 succeeded += 1;
-                if affected >= 0 {
-                    rows_imported += affected;
-                }
+                rows_imported += affected.max(0);
             }
             Err(ExecFailure::Timeout) => {
                 timed_out = true;
@@ -712,7 +716,8 @@ async fn import_dump(
                 break;
             }
             Err(ExecFailure::Cancelled) => {
-                unreachable!("imports do not register cancellable executions")
+                error = Some("Import was cancelled".to_string());
+                break;
             }
         }
     }
@@ -1320,5 +1325,15 @@ mod tests {
         let mut current = "app".to_string();
         assert!(check_dump_scope("USE reporting", &mut current, None).is_none());
         assert_eq!(current, "reporting");
+    }
+
+    #[test]
+    fn sampled_csv_records_report_parse_errors() {
+        let records = vec![Err(csv::Error::from(std::io::Error::other(
+            "injected read failure",
+        )))]
+        .into_iter();
+        let error = sample_csv_records(records).unwrap_err();
+        assert_eq!(error.status, axum::http::StatusCode::BAD_REQUEST);
     }
 }

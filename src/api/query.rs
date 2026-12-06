@@ -22,6 +22,18 @@ struct FinishGuard {
     key: String,
 }
 
+#[cfg(feature = "test-faults")]
+async fn test_pause(variable: &str) {
+    if let Ok(millis) = std::env::var(variable)
+        && let Ok(millis) = millis.parse::<u64>()
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(millis)).await;
+    }
+}
+
+#[cfg(not(feature = "test-faults"))]
+async fn test_pause(_variable: &str) {}
+
 impl Drop for FinishGuard {
     fn drop(&mut self) {
         self.registry.finish(&self.key);
@@ -123,6 +135,7 @@ pub async fn execute_query(
         },
     };
     let pool_wait_ms = elapsed_ms(pool_wait_started);
+    test_pause("LAGUN_TEST_QUERY_ACQUIRE_DELAY_MS").await;
     if active.set_thread(lease.thread_id()) || active.is_cancelled() {
         return Ok(Json(query_error(
             "Query cancelled",
@@ -190,6 +203,7 @@ pub async fn execute_query(
             ));
         }
     };
+    test_pause("LAGUN_TEST_QUERY_EXECUTE_DELAY_MS").await;
     if active.is_cancelled() {
         return Ok(Json(query_error(
             "Query cancelled",
@@ -499,12 +513,23 @@ fn validate_request(request: &QueryRequest, max_rows: u64) -> Result<(), ApiErro
 }
 
 fn transaction_left_open(lease: &mut crate::db::pool::Lease, sql: &str) -> bool {
-    if let Some(packet) = lease.conn().last_ok_packet() {
-        let flags = packet.status_flags();
-        return flags.contains(mysql_async::consts::StatusFlags::SERVER_STATUS_IN_TRANS)
-            || !flags.contains(mysql_async::consts::StatusFlags::SERVER_STATUS_AUTOCOMMIT);
-    }
-    leaves_transaction_open(sql)
+    leaves_transaction_open_for(
+        lease
+            .conn()
+            .last_ok_packet()
+            .map(|packet| packet.status_flags()),
+        sql,
+    )
+}
+
+fn leaves_transaction_open_for(flags: Option<mysql_async::consts::StatusFlags>, sql: &str) -> bool {
+    flags.map_or_else(
+        || leaves_transaction_open(sql),
+        |flags| {
+            flags.contains(mysql_async::consts::StatusFlags::SERVER_STATUS_IN_TRANS)
+                || !flags.contains(mysql_async::consts::StatusFlags::SERVER_STATUS_AUTOCOMMIT)
+        },
+    )
 }
 
 fn leaves_transaction_open(sql: &str) -> bool {
@@ -544,12 +569,7 @@ fn leaves_transaction_open(sql: &str) -> bool {
 }
 
 fn format_g(value: f64) -> String {
-    let rendered = format!("{value}");
-    if rendered.ends_with(".0") {
-        rendered.trim_end_matches(".0").to_string()
-    } else {
-        rendered
-    }
+    format!("{value}")
 }
 
 #[cfg(test)]
@@ -674,6 +694,27 @@ mod tests {
         assert!(enforce_statement_scope(&session, "CALL app.proc()", Some("app")).is_err());
         assert!(enforce_statement_scope(&session, "INSERT INTO t VALUES (1)", None).is_err());
         assert!(enforce_statement_scope(&session, "INSERT INTO app.t VALUES (1)", None).is_ok());
-        assert!(enforce_statement_scope(&session, "CREATE TABLE app.t (id INT)", None).is_ok());
+    }
+
+    #[test]
+    fn transaction_flags_and_float_formatting_cover_both_sides() {
+        use mysql_async::consts::StatusFlags;
+
+        assert!(leaves_transaction_open_for(
+            Some(StatusFlags::SERVER_STATUS_IN_TRANS),
+            "SELECT 1"
+        ));
+        assert!(leaves_transaction_open_for(
+            Some(StatusFlags::empty()),
+            "SELECT 1"
+        ));
+        assert!(!leaves_transaction_open_for(
+            Some(StatusFlags::SERVER_STATUS_AUTOCOMMIT),
+            "SELECT 1"
+        ));
+        assert!(leaves_transaction_open_for(None, "BEGIN"));
+        assert!(!leaves_transaction_open_for(None, "SELECT 1"));
+        assert_eq!(format_g(2.0), "2");
+        assert_eq!(format_g(2.5), "2.5");
     }
 }

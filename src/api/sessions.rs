@@ -1,5 +1,6 @@
 //! Saved-connection CRUD and connection probes.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -46,11 +47,7 @@ pub async fn create_session(
     let session = state
         .store
         .create_session(&data, identity.username.as_deref())
-        .await
-        .map_err(|error| match error {
-            crate::store::StoreError::Crypto(crypto) => ApiError::internal(crypto.to_string()),
-            other => ApiError::internal_from(&other),
-        })?;
+        .await?;
     Ok((StatusCode::CREATED, Json(session)))
 }
 
@@ -128,11 +125,7 @@ pub async fn update_session(
             identity.username.as_deref(),
             data.password.as_deref(),
         )
-        .await
-        .map_err(|error| match error {
-            crate::store::StoreError::Crypto(crypto) => ApiError::internal(crypto.to_string()),
-            other => ApiError::internal_from(&other),
-        })?
+        .await?
         .ok_or_else(|| ApiError::not_found("Session not found"))?;
     Ok(Json(updated))
 }
@@ -168,11 +161,10 @@ pub async fn probe_connection(
 ) -> Result<Json<TestResult>, ApiError> {
     validate_probe(&data, state.config.query_max_result_rows)?;
     require_host_allowed(&state.config, &data.host)?;
-    let caller = identity.username.clone().unwrap_or_else(|| {
-        connect
-            .map(|Extension(connect)| connect.0.ip().to_string())
-            .unwrap_or_else(|| "unknown".to_string())
-    });
+    let caller = probe_caller(
+        identity.username.as_deref(),
+        connect.map(|Extension(connect)| connect.0),
+    );
     check_probe_rate_limit(&state, &caller)?;
     let _permit = state
         .probe_slots
@@ -207,17 +199,12 @@ pub async fn test_session(
     let password = state
         .store
         .get_session_password(&session_id)
-        .await
-        .map_err(|error| match error {
-            crate::store::StoreError::Crypto(error) => ApiError::internal(error.to_string()),
-            other => ApiError::internal_from(&other),
-        })?
+        .await?
         .unwrap_or_default();
-    let caller = identity.username.clone().unwrap_or_else(|| {
-        connect
-            .map(|Extension(connect)| connect.0.ip().to_string())
-            .unwrap_or_else(|| "unknown".to_string())
-    });
+    let caller = probe_caller(
+        identity.username.as_deref(),
+        connect.map(|Extension(connect)| connect.0),
+    );
     check_probe_rate_limit(&state, &caller)?;
     let _permit = state
         .probe_slots
@@ -315,6 +302,23 @@ fn probe_error(error: &MyError, detailed: bool) -> String {
     "The connection could not be established.".to_string()
 }
 
+fn probe_caller(username: Option<&str>, peer: Option<SocketAddr>) -> String {
+    username.map(str::to_string).unwrap_or_else(|| {
+        peer.map(|address| address.ip().to_string())
+            .unwrap_or_else(|| "unknown".to_string())
+    })
+}
+
+fn prune_probe_windows(windows: &mut HashMap<String, Vec<Instant>>, now: Instant) {
+    if windows.len() > PROBE_WINDOW_MAX_CALLERS {
+        windows.retain(|_, stamps| {
+            stamps
+                .last()
+                .is_some_and(|last| now.duration_since(*last) < PROBE_WINDOW)
+        });
+    }
+}
+
 fn check_probe_rate_limit(state: &AppState, caller: &str) -> Result<(), ApiError> {
     let now = Instant::now();
     let mut windows = state.probe_windows.lock();
@@ -327,13 +331,7 @@ fn check_probe_rate_limit(state: &AppState, caller: &str) -> Result<(), ApiError
         ));
     }
     window.push(now);
-    if windows.len() > PROBE_WINDOW_MAX_CALLERS {
-        windows.retain(|_, stamps| {
-            stamps
-                .last()
-                .is_some_and(|last| now.duration_since(*last) < PROBE_WINDOW)
-        });
-    }
+    prune_probe_windows(&mut windows, now);
     Ok(())
 }
 
@@ -639,5 +637,30 @@ mod tests {
             probe_error(&other, false),
             "The connection could not be established."
         );
+        let tls = mysql_async::Error::Io(mysql_async::IoError::Tls(mysql_async::TlsError::Tls(
+            rustls::Error::General("tls failure".into()),
+        )));
+        assert_eq!(probe_error(&tls, false), "TLS handshake failed.");
+    }
+
+    #[test]
+    fn probe_caller_and_window_pruning_cover_fallbacks() {
+        let address: SocketAddr = "127.0.0.1:1234".parse().expect("address");
+        assert_eq!(probe_caller(Some("alice"), None), "alice");
+        assert_eq!(probe_caller(None, Some(address)), "127.0.0.1");
+        assert_eq!(probe_caller(None, None), "unknown");
+
+        let now = Instant::now();
+        let stale = now - PROBE_WINDOW - Duration::from_secs(1);
+        let mut windows: HashMap<String, Vec<Instant>> = (0..=PROBE_WINDOW_MAX_CALLERS)
+            .map(|index| (format!("caller{index}"), vec![stale]))
+            .collect();
+        windows.insert("fresh".into(), vec![now]);
+        prune_probe_windows(&mut windows, now);
+        assert_eq!(windows.len(), 1);
+        assert!(windows.contains_key("fresh"));
+        windows.insert("second".into(), vec![now]);
+        prune_probe_windows(&mut windows, now);
+        assert_eq!(windows.len(), 2);
     }
 }

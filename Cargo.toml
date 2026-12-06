@@ -62,6 +62,7 @@ tracing-appender = "0.2"
 open = "5"
 
 [dev-dependencies]
+mysql_common = "0.37"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "multipart"] }
 tempfile = "3"
 serial_test = "3"

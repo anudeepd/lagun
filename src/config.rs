@@ -460,6 +460,10 @@ mod tests {
         assert_eq!(env_positive_f64("LAGUN_TEST_POSITIVE", 2.5), 2.5);
         guard.set("LAGUN_TEST_POSITIVE", "3.5");
         assert_eq!(env_positive_f64("LAGUN_TEST_POSITIVE", 2.5), 3.5);
+        guard.set("LAGUN_TEST_POSITIVE", "NaN");
+        assert_eq!(env_positive_f64("LAGUN_TEST_POSITIVE", 2.5), 2.5);
+        guard.set("LAGUN_TEST_POSITIVE", "inf");
+        assert_eq!(env_positive_f64("LAGUN_TEST_POSITIVE", 2.5), 2.5);
 
         assert!(!env_bool("LAGUN_TEST_BOOL"));
         guard.set("LAGUN_TEST_BOOL", "0");

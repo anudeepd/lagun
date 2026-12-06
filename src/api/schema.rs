@@ -76,15 +76,9 @@ async fn fetch_tables(
     lease: &mut crate::db::pool::Lease,
     schemas: &[String],
 ) -> Result<BTreeMap<String, Vec<TableInfo>>, ApiError> {
-    if schemas.is_empty() {
-        return Ok(BTreeMap::new());
-    }
     let in_list = schemas
         .iter()
-        .map(|schema| {
-            crate::db::util::escape_json_value(&Value::String(schema.clone()))
-                .unwrap_or_else(|_| "''".to_string())
-        })
+        .map(|schema| crate::db::util::escape_json_string(schema))
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!(
@@ -93,6 +87,13 @@ async fn fetch_tables(
          ORDER BY TABLE_SCHEMA, TABLE_NAME"
     );
     let result = rows(state, lease, &sql).await?;
+    Ok(group_table_rows(schemas, result))
+}
+
+fn group_table_rows(
+    schemas: &[String],
+    result: Vec<Vec<Value>>,
+) -> BTreeMap<String, Vec<TableInfo>> {
     let mut grouped: BTreeMap<String, Vec<TableInfo>> = schemas
         .iter()
         .map(|schema| (schema.clone(), Vec::new()))
@@ -111,7 +112,7 @@ async fn fetch_tables(
         };
         grouped.entry(schema).or_default().push(table);
     }
-    Ok(grouped)
+    grouped
 }
 
 pub async fn list_columns(
@@ -204,6 +205,10 @@ pub async fn list_indexes(
         sql_string(&table)
     );
     let result = rows(&state, &mut lease, &sql).await?;
+    Ok(Json(merge_index_rows(result)))
+}
+
+fn merge_index_rows(result: Vec<Vec<Value>>) -> Vec<IndexInfo> {
     let mut indexes: Vec<IndexInfo> = Vec::new();
     for row in result {
         let Some(name) = cell_string(row.first()) else {
@@ -225,7 +230,7 @@ pub async fn list_indexes(
             });
         }
     }
-    Ok(Json(indexes))
+    indexes
 }
 
 pub async fn list_functions(
@@ -247,12 +252,14 @@ pub async fn list_functions(
         sql_string(&database)
     );
     let result = rows(&state, &mut lease, &sql).await?;
-    Ok(Json(
-        result
-            .into_iter()
-            .filter_map(|row| cell_string(row.first()))
-            .collect(),
-    ))
+    Ok(Json(function_names(result)))
+}
+
+fn function_names(result: Vec<Vec<Value>>) -> Vec<String> {
+    result
+        .into_iter()
+        .filter_map(|row| cell_string(row.first()))
+        .collect()
 }
 
 pub async fn get_create_sql(
@@ -338,5 +345,58 @@ mod tests {
     fn sql_string_quotes_values() {
         assert_eq!(sql_string("plain"), "'plain'");
         assert_eq!(sql_string("O'Brien"), "'O''Brien'");
+    }
+
+    #[test]
+    fn table_index_and_function_rows_skip_null_cells() {
+        let schemas = vec!["app".to_string()];
+        let tables = group_table_rows(
+            &schemas,
+            vec![
+                vec![Value::Null],
+                vec![
+                    serde_json::json!("app"),
+                    serde_json::json!("items"),
+                    serde_json::json!("BASE TABLE"),
+                    Value::Null,
+                    serde_json::json!(1),
+                    serde_json::json!(2),
+                    Value::Null,
+                ],
+            ],
+        );
+        assert_eq!(tables["app"].len(), 1);
+        assert_eq!(tables["app"][0].name, "items");
+        assert_eq!(tables["app"][0].engine, None);
+        assert_eq!(tables["app"][0].comment, "");
+
+        let indexes = merge_index_rows(vec![
+            vec![Value::Null],
+            vec![
+                serde_json::json!("idx"),
+                Value::Null,
+                serde_json::json!(1),
+                serde_json::json!("BTREE"),
+            ],
+            vec![
+                serde_json::json!("idx"),
+                serde_json::json!("b"),
+                serde_json::json!(0),
+                serde_json::json!("BTREE"),
+            ],
+            vec![
+                serde_json::json!("other"),
+                serde_json::json!("c"),
+                serde_json::json!(0),
+                serde_json::json!("BTREE"),
+            ],
+        ]);
+        assert_eq!(indexes.len(), 2);
+        assert_eq!(indexes[0].columns, vec!["b"]);
+        assert!(!indexes[0].is_unique);
+        assert_eq!(indexes[1].columns, vec!["c"]);
+
+        let names = function_names(vec![vec![Value::Null], vec![serde_json::json!("f")]]);
+        assert_eq!(names, vec!["f"]);
     }
 }

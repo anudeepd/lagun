@@ -212,6 +212,18 @@ mod tests {
         sink.record(record("second"));
         assert_eq!(sink.dropped.load(Ordering::Relaxed), 1001);
         sink.shutdown().await;
+
+        // The warning is throttled to the first drop of each thousand.
+        let (sender, _receiver) = mpsc::channel(1);
+        let sink = AuditSink {
+            sender: Mutex::new(Some(sender)),
+            dropped: AtomicU64::new(0),
+            task: Mutex::new(None),
+        };
+        sink.record(record("first"));
+        sink.record(record("second"));
+        assert_eq!(sink.dropped.load(Ordering::Relaxed), 1);
+        sink.shutdown().await;
     }
 
     fn test_config(directory: &std::path::Path) -> Config {

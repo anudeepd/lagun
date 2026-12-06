@@ -81,16 +81,17 @@ pub fn tokenize(sql: &str) -> Vec<AnalysisToken> {
             }
             continue;
         }
-        if byte == b'-' && index + 1 < bytes.len() && bytes[index + 1] == b'-' {
-            let after = bytes.get(index + 2).copied();
-            if after.is_none()
-                || after.is_some_and(|value| value.is_ascii_whitespace() || value < 32)
-            {
-                while index < bytes.len() && bytes[index] != b'\n' {
-                    index += 1;
-                }
-                continue;
+        if byte == b'-'
+            && index + 1 < bytes.len()
+            && bytes[index + 1] == b'-'
+            && bytes
+                .get(index + 2)
+                .is_none_or(|value| value.is_ascii_whitespace() || *value < 32)
+        {
+            while index < bytes.len() && bytes[index] != b'\n' {
+                index += 1;
             }
+            continue;
         }
         if byte == b'/' && index + 1 < bytes.len() && bytes[index + 1] == b'*' {
             index += 2;
@@ -266,10 +267,8 @@ pub fn unwrap_executable_comments(sql: &str) -> String {
             if executable {
                 // Blank `/*!` plus the optional version number, keep the body,
                 // and blank the closing `*/`. The body stays live SQL.
-                let mut body = index + 2;
-                if bytes.get(body) == Some(&b'!') {
-                    body += 1;
-                }
+                // The `!` was checked by the `executable` branch above.
+                let mut body = index + 3;
                 while body < end && (bytes[body].is_ascii_digit() || bytes[body] == b' ') {
                     body += 1;
                 }
@@ -1064,6 +1063,11 @@ mod tests {
         assert!(tokens.iter().any(|t| t.text == "1.5e-2"));
         assert!(tokens.iter().any(|t| t.kind == TokenKind::Number));
         assert_eq!(tokens.last().unwrap().kind, TokenKind::Symbol(';'));
+        // A bare word can start with a non-ASCII byte, and a block comment can
+        // contain a lone `*` that is not the closing marker.
+        let tokens = tokenize("éclair /* a * b */ 1");
+        assert_eq!(tokens[0].text, "éclair");
+        assert_eq!(tokens.last().unwrap().text, "1");
         // A closing paren below depth zero saturates instead of underflowing.
         assert_eq!(tokenize(")")[0].depth, 0);
     }

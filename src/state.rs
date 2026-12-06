@@ -87,6 +87,16 @@ impl AppState {
             })
         };
         let audit = AuditSink::start(store.clone(), config.clone());
+        let export_slots = Arc::new(tokio::sync::Semaphore::new(export_concurrency));
+        #[cfg(feature = "test-faults")]
+        if std::env::var_os("LAGUN_TEST_CLOSE_EXPORT_SLOTS").is_some() {
+            export_slots.close();
+        }
+        let probe_slots = Arc::new(tokio::sync::Semaphore::new(3));
+        #[cfg(feature = "test-faults")]
+        if std::env::var_os("LAGUN_TEST_CLOSE_PROBE_SLOTS").is_some() {
+            probe_slots.close();
+        }
         Ok(Arc::new(Self {
             config,
             store,
@@ -94,8 +104,8 @@ impl AppState {
             pools,
             presence,
             queries: QueryRegistry::new(),
-            export_slots: Arc::new(tokio::sync::Semaphore::new(export_concurrency)),
-            probe_slots: Arc::new(tokio::sync::Semaphore::new(3)),
+            export_slots,
+            probe_slots,
             probe_windows: parking_lot::Mutex::new(HashMap::new()),
             analyze_cache: parking_lot::Mutex::new(HashMap::new()),
             audit,
@@ -117,10 +127,13 @@ impl AppState {
 
     pub async fn shutdown(&self) {
         self.ready.store(false, Ordering::Release);
-        if let Some(handle) = self.reaper.lock().take() {
-            handle.abort();
-        }
-        if let Some(handle) = self.presence_reaper.lock().take() {
+        for handle in [
+            self.reaper.lock().take(),
+            self.presence_reaper.lock().take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             handle.abort();
         }
         self.pools.close_all().await;

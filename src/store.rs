@@ -413,6 +413,13 @@ impl Store {
         .bind(owner)
         .execute(&self.pool)
         .await?;
+        #[cfg(feature = "test-faults")]
+        if std::env::var_os("LAGUN_TEST_SESSION_VANISHES").is_some() {
+            let _ = sqlx::query("DELETE FROM sessions WHERE id = ?")
+                .bind(&id)
+                .execute(&self.pool)
+                .await;
+        }
         self.get_session(&id, owner)
             .await?
             .map(Ok)
@@ -1216,6 +1223,22 @@ mod tests {
         assert!(managed.selected_databases.is_empty());
         assert!(managed.is_default);
         assert!(managed.ssl_enabled);
+        sqlx::query(
+            "INSERT OR REPLACE INTO session_user_scope \
+             (session_id, username, selected_databases) VALUES (?, ?, ?)",
+        )
+        .bind(&managed.id)
+        .bind("alice")
+        .bind("[\"dev\"]")
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        let scoped = store.list_sessions_for_user("alice").await.unwrap();
+        let scoped_managed = scoped
+            .iter()
+            .find(|session| session.managed)
+            .expect("scoped managed session");
+        assert_eq!(scoped_managed.selected_databases, ["dev"]);
         assert!(store.is_managed_session(&managed.id).await.unwrap());
         assert!(
             store

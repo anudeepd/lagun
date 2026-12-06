@@ -83,10 +83,7 @@ pub async fn connections(
         .store
         .list_admin_connections(after.as_deref(), limit)
         .await
-        .map_err(|error| match error {
-            crate::store::StoreError::BadCursor => ApiError::bad_request("Invalid cursor"),
-            other => ApiError::from(other),
-        })?;
+        .map_err(admin_store_error)?;
     Ok(Json(AdminConnectionsResponse {
         items,
         next_cursor,
@@ -104,10 +101,13 @@ pub async fn users(
         .as_ref()
         .expect("administrator access implies an LDAP runtime");
     let policy = ldap.policy.clone();
-    let snapshot = tokio::task::spawn_blocking(move || policy.snapshot())
-        .await
-        .map_err(|error| ApiError::internal(error.to_string()))?
-        .map_err(policy_error)?;
+    let snapshot = tokio::task::spawn_blocking(move || {
+        injected_policy_panic();
+        policy.snapshot()
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?
+    .map_err(policy_error)?;
     let allowed: HashSet<String> = snapshot
         .allowed_users
         .iter()
@@ -176,6 +176,7 @@ pub async fn add_user(
     let username_for_policy = username.clone();
     let expected = payload.expected_fingerprint.clone();
     let mutation = tokio::task::spawn_blocking(move || {
+        injected_policy_panic();
         policy.mutate(&username_for_policy, true, expected.as_deref())
     })
     .await
@@ -220,6 +221,7 @@ pub async fn remove_user(
     let username_for_policy = username.clone();
     let expected = expected.map(str::to_string);
     let mutation = tokio::task::spawn_blocking(move || {
+        injected_policy_panic();
         policy.mutate(&username_for_policy, false, expected.as_deref())
     })
     .await
@@ -358,6 +360,23 @@ fn normalize_username(username: &str) -> Result<String, ApiError> {
     Ok(normalized)
 }
 
+fn admin_store_error(error: crate::store::StoreError) -> ApiError {
+    match error {
+        crate::store::StoreError::BadCursor => ApiError::bad_request("Invalid cursor"),
+        other => ApiError::from(other),
+    }
+}
+
+#[cfg(feature = "test-faults")]
+fn injected_policy_panic() {
+    if std::env::var_os("LAGUN_TEST_POLICY_PANIC").is_some() {
+        panic!("injected LDAP policy failure");
+    }
+}
+
+#[cfg(not(feature = "test-faults"))]
+fn injected_policy_panic() {}
+
 fn policy_error(error: crate::auth::PolicyError) -> ApiError {
     match error {
         crate::auth::PolicyError::Conflict(message) => ApiError::conflict(message),
@@ -440,6 +459,14 @@ fn parse_optional_range(
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn store_errors_map_bad_cursors_and_other_failures() {
+        let cursor = admin_store_error(crate::store::StoreError::BadCursor);
+        assert_eq!(cursor.status, axum::http::StatusCode::BAD_REQUEST);
+        let other = admin_store_error(crate::store::StoreError::Other("boom".into()));
+        assert_eq!(other.status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    }
 
     #[test]
     fn usernames_are_trimmed_lowercased_and_validated() {

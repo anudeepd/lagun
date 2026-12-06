@@ -95,7 +95,6 @@ impl<R: std::io::Read> SqlStatementReader<R> {
                 self.start_line = self.line;
             }
             if self.state == State::Normal
-                && !self.delimiter.is_empty()
                 && byte == self.delimiter[0]
                 && self
                     .source
@@ -120,11 +119,11 @@ impl<R: std::io::Read> SqlStatementReader<R> {
                         self.state = State::Backtick;
                     } else if byte == b'#'
                         || (byte == b'-'
-                            && self.source.peek(2) == b"--"
+                            && self.source.peek(1) == b"-"
                             && self
                                 .source
-                                .peek(3)
-                                .get(2)
+                                .peek(2)
+                                .get(1)
                                 .is_none_or(|next| next.is_ascii_whitespace() || *next < 32))
                     {
                         self.state = State::LineComment;
@@ -513,9 +512,20 @@ mod tests {
             split_sql_script("SELECT 1--x", 1000).unwrap(),
             vec!["SELECT 1--x"]
         );
+        // A semicolon inside a `--` comment does not end the statement.
         assert_eq!(
             split_sql_script("SELECT 1 -- x;\nSELECT 2", 1000).unwrap(),
-            vec!["SELECT 1 -- x", "SELECT 2"]
+            vec!["SELECT 1 -- x;\nSELECT 2"]
+        );
+        assert_eq!(
+            split_sql_script("SELECT 1 --\t; SELECT 2;", 1000).unwrap(),
+            vec!["SELECT 1 --\t; SELECT 2;"]
+        );
+        // Three dashes followed by a digit are arithmetic, so the semicolon
+        // still splits. A `--` pair inside them would need a following space.
+        assert_eq!(
+            split_sql_script("SELECT 1---2; SELECT 3;", 1000).unwrap(),
+            vec!["SELECT 1---2", "SELECT 3"]
         );
     }
 }

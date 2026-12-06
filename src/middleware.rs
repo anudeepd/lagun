@@ -296,8 +296,8 @@ fn origin_allowed(request: &Request, origin: &str) -> bool {
         .headers()
         .get("x-forwarded-host")
         .and_then(|value| value.to_str().ok())
-        && let Some(first) = forwarded.split(',').next()
     {
+        let first = forwarded.split(',').next().unwrap_or_default();
         allowed.push(first.trim().to_string());
     }
     if std::env::var_os("LAGUN_DEV").is_some() {

@@ -114,9 +114,7 @@ fn init_logging(log_file: Option<&PathBuf>) -> Option<tracing_appender::non_bloc
         .with_target(true)
         .with_ansi(std::io::stdout().is_terminal());
     if let Some(path) = log_file {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
+        let _ = path.parent().map(std::fs::create_dir_all);
         let directory = path.parent().unwrap_or_else(|| std::path::Path::new("."));
         let name = path
             .file_name()
@@ -197,6 +195,10 @@ fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
             let url = url.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(1500)).await;
+                #[cfg(feature = "test-faults")]
+                if std::env::var_os("LAGUN_TEST_SKIP_OPEN").is_some() {
+                    return;
+                }
                 let _ = open::that(url);
             });
         }
