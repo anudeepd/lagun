@@ -1,7 +1,21 @@
 # Releasing Lagun
 
-Releases are created from **Actions → Release → Run workflow** on the `main` branch. Choose a semantic version bump (`patch`, `minor`, or `major`) and leave **publish** unchecked for a preview. Preview runs validate the current synchronized version, run all backend and frontend checks, build and smoke-test the wheel and source distribution, then retain the tested files as the `lagun-dist` workflow artifact; they do not commit, tag, create a GitHub Release, or publish to PyPI.
+Releases are built by **Actions → Release → Run workflow** with a tag such as
+`v0.4.0`. The workflow builds the SPA, compiles the release binary for Linux
+x86_64 and macOS arm64, and creates a GitHub Release with both binaries. The
+frontend is embedded, so each artifact is a single executable.
 
-For a release, select **publish** and the intended bump. The workflow calculates the next version from `pyproject.toml`, verifies that the corresponding `v<version>` tag is unused, synchronizes the Python, npm, npm lock, and uv lock versions, and builds and validates both distributions. After all checks succeed it commits the version files to `main`, creates the GitHub Release with the exact tested distribution artifacts, and publishes those artifacts to PyPI through GitHub OIDC. The `pypi` GitHub environment is already configured as the PyPI Trusted Publisher for `anudeepd/lagun` and this `release.yml` workflow; no API token is used.
+Before dispatching:
 
-The release checks require `uv sync --extra dev --extra ldap`, `uv lock --check`, Ruff, backend tests, frontend npm lint/tests/build, generated license notices, a freshness check of both committed frontend output locations, and the `e2e` Playwright suite against an isolated MySQL 8 service (with Chromium and Firefox installed). Before dispatching a real release, merge the desired code and changelog updates to `main`, ensure the committed frontend bundle and notices are current, and confirm the run has permission to push the version commit to `main`.
+1. Set the version in `Cargo.toml` and run `npm version <version> --no-git-tag-version`
+   in `frontend/`.
+2. Rebuild the committed bundle with `make frontend` and commit `static/`.
+3. Update `CHANGELOG.md`.
+4. Run `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`,
+   `cargo test`, and `cargo test --test integration -- --ignored --test-threads=1`.
+5. Run `make e2e` with a local MariaDB.
+6. Confirm `tools/differential.py` still matches the Python baseline when a
+   Python deployment is available.
+
+The workflow does not bump versions or push commits. It publishes the exact
+binary built from the dispatched commit.

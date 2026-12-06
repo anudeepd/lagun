@@ -5,7 +5,29 @@ All notable changes to Lagun are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.0] - 2026-12-06
+
+### Changed
+
+- **Rust server.** The Python FastAPI backend is replaced by a single Rust
+  binary that serves the API and the embedded SPA. The SQLite schema, saved
+  connections, Fernet-encrypted passwords, and audit history remain compatible.
+- **LDAPGate proxy mode.** LDAP authentication now uses LDAPGate's standalone
+  reverse proxy and a trusted `X-Forwarded-User` header instead of in-process
+  Python middleware. The admin console still edits `ldap.allowed_users`
+  atomically.
+- **Explicit multi-statement rejection.** `POST /query` rejects a body with
+  more than one statement instead of silently running only the first. The SPA
+  already splits scripts before sending them.
+- **Measured performance.** On an Apple M6 with local MariaDB, idle memory fell
+  from 68 MB to 14.5 MB, `/sessions` throughput rose from 2.3k to 68k req/s,
+  `SELECT 1` from 1.5k to 49k req/s, and a 22 MB export from 0.49 s to 0.07 s.
+  See `docs/BENCHMARKS.md`.
+
+### Removed
+
+- Python packaging, `uv`, Ruff, pytest, and the `lagun` Python package.
+- The embedded Python LDAPGate middleware.
 
 ### Added
 

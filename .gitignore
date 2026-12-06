@@ -1,19 +1,23 @@
-# Python
-__pycache__/
-*.py[cod]
-*.egg-info/
-dist/
-build/
-*.egg
-.eggs/
+# Rust
+/target/
+Cargo.lock.bak
 
-# Virtual environments
-.venv/
-venv/
-env/
+# Local development services
+/.dev/
 
-# uv
-.python-version
+# Frontend
+frontend/node_modules
+frontend/dist/
+frontend/test-results/
+
+# E2E
+e2e/node_modules
+e2e/test-results/
+e2e/coverage-e2e/
+e2e/.lagun-e2e.db*
+
+# Build output
+/static/assets/*.map
 
 # IDE
 .vscode/
@@ -25,36 +29,12 @@ env/
 .DS_Store
 Thumbs.db
 
-# Frontend
-frontend/node_modules/
-frontend/dist/
-frontend/test-results/
-
-# E2E
-e2e/node_modules/
-e2e/test-results/
-e2e/coverage-e2e/
-lagun/static/assets/*.map
-
-# Project specific
+# Local files
 *.db
 *.sqlite
 lagun.log
-
-# Test and tool residue
-/test-results/
-.pytest_cache/
-.ruff_cache/
-coverage/
-.coverage
-.scannerwork/
-
-# Local only
-think
-BRANDING.md
-/favicon.svg
+ldapgate.yaml
 .claude/
-.ocr/
 .codex/
 .opencode/
 .agents/
@@ -64,5 +44,3 @@ AGENTS.md
 PLAN-*.md
 TESTING.md
 TODO.md
-ldapgate.yaml
-.gstack/

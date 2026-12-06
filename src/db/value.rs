@@ -1,0 +1,278 @@
+//! MySQL value -> JSON serialization.
+//!
+//! The grid's contract is defined by what the Python driver produced:
+//! integers beyond JavaScript's safe range become strings, DECIMAL stays an
+//! exact string, binary values become `0x…`, and dates use MySQL's textual
+//! forms (`YYYY-MM-DD HH:MM:SS[.ffffff]`).
+
+use mysql_async::consts::ColumnType;
+use mysql_async::{Column, Value};
+use serde_json::{Number, Value as Json};
+
+const JS_MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+
+pub fn columns_to_names(columns: &[Column]) -> Vec<String> {
+    columns
+        .iter()
+        .map(|column| column.name_str().into_owned())
+        .collect()
+}
+
+pub fn row_to_json(row: &mysql_async::Row) -> Vec<Json> {
+    let columns = row.columns_ref();
+    (0..row.len())
+        .map(|index| match row.as_ref(index) {
+            Some(value) => value_to_json(value, &columns[index]),
+            None => Json::Null,
+        })
+        .collect()
+}
+
+pub fn value_to_json(value: &Value, column: &Column) -> Json {
+    match value {
+        Value::NULL => Json::Null,
+        Value::Int(number) => {
+            if number.unsigned_abs() > JS_MAX_SAFE_INTEGER as u64 {
+                Json::String(number.to_string())
+            } else {
+                Json::Number(Number::from(*number))
+            }
+        }
+        Value::UInt(number) => {
+            if *number > JS_MAX_SAFE_INTEGER as u64 {
+                Json::String(number.to_string())
+            } else {
+                Json::Number(Number::from(*number))
+            }
+        }
+        Value::Float(number) => float_json(*number as f64),
+        Value::Double(number) => float_json(*number),
+        Value::Date(year, month, day, hour, minute, second, micros) => {
+            if *year == 0 {
+                return Json::Null;
+            }
+            if matches!(
+                column.column_type(),
+                ColumnType::MYSQL_TYPE_DATE | ColumnType::MYSQL_TYPE_NEWDATE
+            ) {
+                Json::String(format!("{year:04}-{month:02}-{day:02}"))
+            } else {
+                let base =
+                    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}");
+                if *micros == 0 {
+                    Json::String(base)
+                } else {
+                    Json::String(format!("{base}.{micros:06}"))
+                }
+            }
+        }
+        Value::Time(negative, days, hours, minutes, seconds, micros) => Json::String(
+            format_mysql_time(*negative, *days, *hours, *minutes, *seconds, *micros),
+        ),
+        Value::Bytes(bytes) => bytes_to_json(bytes, column),
+    }
+}
+
+fn float_json(number: f64) -> Json {
+    Number::from_f64(number)
+        .map(Json::Number)
+        // MySQL cannot produce NaN or infinity, but a malformed server response
+        // must not take the process down.
+        .unwrap_or(Json::Null)
+}
+
+fn bytes_to_json(bytes: &[u8], column: &Column) -> Json {
+    use ColumnType::*;
+    let column_type = column.column_type();
+    let is_binary = column.character_set() == 63;
+    let unsigned = column
+        .flags()
+        .contains(mysql_async::consts::ColumnFlags::UNSIGNED_FLAG);
+    match column_type {
+        MYSQL_TYPE_TINY | MYSQL_TYPE_SHORT | MYSQL_TYPE_INT24 | MYSQL_TYPE_LONG
+        | MYSQL_TYPE_LONGLONG | MYSQL_TYPE_YEAR => {
+            let text = String::from_utf8_lossy(bytes);
+            if let Ok(value) = text.parse::<i64>() {
+                if value.unsigned_abs() > JS_MAX_SAFE_INTEGER as u64 {
+                    return Json::String(text.into_owned());
+                }
+                return Json::Number(Number::from(value));
+            }
+            if let Ok(value) = text.parse::<u64>() {
+                if value > JS_MAX_SAFE_INTEGER as u64 {
+                    return Json::String(text.into_owned());
+                }
+                return Json::Number(Number::from(value));
+            }
+            Json::String(text.into_owned())
+        }
+        MYSQL_TYPE_FLOAT | MYSQL_TYPE_DOUBLE => String::from_utf8_lossy(bytes)
+            .parse::<f64>()
+            .map(float_json)
+            .unwrap_or_else(|_| Json::String(String::from_utf8_lossy(bytes).into_owned())),
+        MYSQL_TYPE_BIT | MYSQL_TYPE_GEOMETRY => hex_json(bytes),
+        MYSQL_TYPE_DECIMAL | MYSQL_TYPE_NEWDECIMAL => {
+            Json::String(String::from_utf8_lossy(bytes).into_owned())
+        }
+        MYSQL_TYPE_TINY_BLOB | MYSQL_TYPE_MEDIUM_BLOB | MYSQL_TYPE_LONG_BLOB | MYSQL_TYPE_BLOB
+            if is_binary =>
+        {
+            hex_json(bytes)
+        }
+        MYSQL_TYPE_STRING | MYSQL_TYPE_VAR_STRING | MYSQL_TYPE_VARCHAR if is_binary => {
+            hex_json(bytes)
+        }
+        _ => {
+            let _ = unsigned;
+            Json::String(String::from_utf8_lossy(bytes).into_owned())
+        }
+    }
+}
+
+fn hex_json(bytes: &[u8]) -> Json {
+    let mut value = String::with_capacity(2 + bytes.len() * 2);
+    value.push_str("0x");
+    for byte in bytes {
+        use std::fmt::Write;
+        let _ = write!(value, "{byte:02x}");
+    }
+    Json::String(value)
+}
+
+/// Render a TIME value the way MySQL does: `±HHH:MM:SS[.ffffff]`.
+pub fn format_mysql_time(
+    negative: bool,
+    days: u32,
+    hours: u8,
+    minutes: u8,
+    seconds: u8,
+    micros: u32,
+) -> String {
+    let total_hours = days as u64 * 24 + hours as u64;
+    let sign = if negative { "-" } else { "" };
+    let base = format!("{sign}{total_hours:02}:{minutes:02}:{seconds:02}");
+    if micros == 0 {
+        base
+    } else {
+        format!("{base}.{micros:06}")
+    }
+}
+
+/// Render a driver value as a lossless MySQL literal, matching the Python
+/// export path (integers raw, strings quoted, binary as `0x…`, dates quoted).
+pub fn value_to_sql_literal(value: &Value, column: &Column) -> String {
+    use ColumnType::*;
+    let column_type = column.column_type();
+    let is_binary = column.character_set() == 63;
+    match value {
+        Value::NULL => "NULL".to_string(),
+        Value::Int(number) => number.to_string(),
+        Value::UInt(number) => number.to_string(),
+        Value::Float(number) => number_json(*number as f64),
+        Value::Double(number) => number_json(*number),
+        Value::Date(year, month, day, hour, minute, second, micros) => {
+            if *year == 0 {
+                return "NULL".to_string();
+            }
+            let text = if matches!(column_type, MYSQL_TYPE_DATE | MYSQL_TYPE_NEWDATE) {
+                format!("{year:04}-{month:02}-{day:02}")
+            } else if *micros == 0 {
+                format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
+            } else {
+                format!(
+                    "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{micros:06}"
+                )
+            };
+            quote_text(&text)
+        }
+        Value::Time(negative, days, hours, minutes, seconds, micros) => quote_text(
+            &format_mysql_time(*negative, *days, *hours, *minutes, *seconds, *micros),
+        ),
+        Value::Bytes(bytes) => match column_type {
+            MYSQL_TYPE_TINY | MYSQL_TYPE_SHORT | MYSQL_TYPE_INT24 | MYSQL_TYPE_LONG
+            | MYSQL_TYPE_LONGLONG | MYSQL_TYPE_YEAR => String::from_utf8_lossy(bytes).into_owned(),
+            MYSQL_TYPE_FLOAT | MYSQL_TYPE_DOUBLE => String::from_utf8_lossy(bytes)
+                .parse::<f64>()
+                .map(number_json)
+                .unwrap_or_else(|_| quote_text(&String::from_utf8_lossy(bytes))),
+            MYSQL_TYPE_DECIMAL | MYSQL_TYPE_NEWDECIMAL => {
+                quote_text(&String::from_utf8_lossy(bytes))
+            }
+            MYSQL_TYPE_BIT | MYSQL_TYPE_GEOMETRY => hex_literal(bytes),
+            MYSQL_TYPE_TINY_BLOB
+            | MYSQL_TYPE_MEDIUM_BLOB
+            | MYSQL_TYPE_LONG_BLOB
+            | MYSQL_TYPE_BLOB
+                if is_binary =>
+            {
+                hex_literal(bytes)
+            }
+            MYSQL_TYPE_STRING | MYSQL_TYPE_VAR_STRING | MYSQL_TYPE_VARCHAR if is_binary => {
+                hex_literal(bytes)
+            }
+            _ => quote_text(&String::from_utf8_lossy(bytes)),
+        },
+    }
+}
+
+fn number_json(number: f64) -> String {
+    Number::from_f64(number)
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "NULL".to_string())
+}
+
+fn hex_literal(bytes: &[u8]) -> String {
+    let mut rendered = String::with_capacity(2 + bytes.len() * 2);
+    rendered.push_str("0x");
+    for byte in bytes {
+        use std::fmt::Write;
+        let _ = write!(rendered, "{byte:02x}");
+    }
+    rendered
+}
+
+fn quote_text(value: &str) -> String {
+    if value.contains('\\') || value.contains('\0') || value.contains('\u{1a}') {
+        let hex: String = value
+            .as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        return format!("CONVERT(0x{hex} USING utf8mb4)");
+    }
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// Decode the grid's `0x…` text for a binary column back into bytes.
+pub fn decode_hex_literal(value: &str) -> Option<Vec<u8>> {
+    let rest = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))?;
+    if rest.len() % 2 != 0 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(rest.len() / 2);
+    for index in (0..rest.len()).step_by(2) {
+        let byte = u8::from_str_radix(&rest[index..index + 2], 16).ok()?;
+        bytes.push(byte);
+    }
+    Some(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_time_values() {
+        assert_eq!(format_mysql_time(false, 0, 12, 34, 56, 0), "12:34:56");
+        assert_eq!(format_mysql_time(true, 1, 2, 3, 4, 5), "-26:03:04.000005");
+    }
+
+    #[test]
+    fn decodes_grid_hex() {
+        assert_eq!(decode_hex_literal("0x00ff"), Some(vec![0, 255]));
+        assert_eq!(decode_hex_literal("0x1"), None);
+        assert_eq!(decode_hex_literal("plain"), None);
+    }
+}

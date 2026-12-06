@@ -1,0 +1,425 @@
+//! LDAP administrator API.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::{Extension, Path, RawQuery, State};
+use chrono::{Duration, Utc};
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::auth::{Identity, valid_username};
+use crate::error::ApiError;
+use crate::models::{
+    AdminActivityResponse, AdminConnectionsResponse, AdminOverview, AdminPresenceResponse,
+    AdminPurgeResult, AdminQueriesResponse, AdminRetention, AdminUser, AdminUserAddResult,
+    AdminUserRemovalResult, AdminUsersResponse,
+};
+use crate::presence::epoch_seconds;
+use crate::state::AppState;
+
+const MIN_RETENTION_DAYS: i64 = 7;
+const MAX_RETENTION_DAYS: i64 = 3650;
+
+#[derive(Debug, Deserialize)]
+pub struct PurgeRequest {
+    older_than_days: i64,
+    confirmation: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AdminUserCreate {
+    username: String,
+    #[serde(default)]
+    expected_fingerprint: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct AdminUserMutation {
+    #[serde(default)]
+    expected_fingerprint: Option<String>,
+}
+
+pub async fn overview(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+) -> Result<Json<AdminOverview>, ApiError> {
+    identity.require_admin(state.ldap_enabled())?;
+    let (total, managed, private) = state.store.count_admin_connections().await?;
+    let day_ago =
+        (Utc::now() - Duration::days(1)).to_rfc3339_opts(chrono::SecondsFormat::Micros, false);
+    let (event_count, user_count) = state.store.audit_summary(Some(&day_ago)).await?;
+    let presence = state.presence.list();
+    let live_users: HashSet<&str> = presence
+        .iter()
+        .map(|entry| entry.username.as_str())
+        .collect();
+    Ok(Json(AdminOverview {
+        connection_count: total,
+        managed_connection_count: managed,
+        private_connection_count: private,
+        audit_event_count: event_count,
+        audit_user_count: user_count,
+        live_user_count: live_users.len(),
+        active_query_count: state.queries.count(),
+        window_hours: 24,
+        observed_at: epoch_seconds(),
+    }))
+}
+
+pub async fn connections(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+    RawQuery(raw): RawQuery,
+) -> Result<Json<AdminConnectionsResponse>, ApiError> {
+    identity.require_admin(state.ldap_enabled())?;
+    let params = parse_query(raw.as_deref());
+    let limit = parse_range(&params, "limit", 100, 1, 500)?;
+    let after = params
+        .get("after")
+        .and_then(|values| values.first())
+        .cloned();
+    let (items, next_cursor) = state
+        .store
+        .list_admin_connections(after.as_deref(), limit)
+        .await
+        .map_err(|error| match error {
+            crate::store::StoreError::BadCursor => ApiError::bad_request("Invalid cursor"),
+            other => ApiError::from(other),
+        })?;
+    Ok(Json(AdminConnectionsResponse {
+        items,
+        next_cursor,
+        observed_at: epoch_seconds(),
+    }))
+}
+
+pub async fn users(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+) -> Result<Json<AdminUsersResponse>, ApiError> {
+    identity.require_admin(state.ldap_enabled())?;
+    let ldap = state
+        .ldap
+        .as_ref()
+        .ok_or_else(|| ApiError::forbidden("Administrator access denied"))?;
+    let snapshot = ldap.policy.snapshot().map_err(policy_error)?;
+    let allowed: HashSet<String> = snapshot
+        .allowed_users
+        .iter()
+        .map(|username| username.to_lowercase())
+        .collect();
+    let mut display_names: BTreeMap<String, String> = BTreeMap::new();
+    for username in &snapshot.allowed_users {
+        let trimmed = username.trim();
+        display_names
+            .entry(trimmed.to_lowercase())
+            .or_insert_with(|| trimmed.to_string());
+    }
+    let mut stats: HashMap<String, (i64, i64)> = HashMap::new();
+    for entry in state.presence.list() {
+        let username = entry.username.trim();
+        let key = username.to_lowercase();
+        display_names
+            .entry(key.clone())
+            .or_insert_with(|| username.to_string());
+        let stat = stats.entry(key).or_default();
+        stat.0 += 1;
+        stat.1 += entry.tabs.len() as i64;
+    }
+    let items = display_names
+        .into_iter()
+        .map(|(key, username)| {
+            let (active_clients, active_tabs) = stats.get(&key).copied().unwrap_or((0, 0));
+            AdminUser {
+                username,
+                active_clients,
+                active_tabs,
+                policy_state: if allowed.contains(&key) {
+                    "allowed".to_string()
+                } else {
+                    "observed".to_string()
+                },
+            }
+        })
+        .collect();
+    Ok(Json(AdminUsersResponse {
+        items,
+        fingerprint: snapshot.fingerprint,
+        observed_at: epoch_seconds(),
+    }))
+}
+
+pub async fn add_user(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+    Json(payload): Json<AdminUserCreate>,
+) -> Result<Json<AdminUserAddResult>, ApiError> {
+    identity.require_admin(state.ldap_enabled())?;
+    let ldap = state
+        .ldap
+        .as_ref()
+        .ok_or_else(|| ApiError::forbidden("Administrator access denied"))?;
+    let username = normalize_username(&payload.username)?;
+    if payload
+        .expected_fingerprint
+        .as_deref()
+        .is_some_and(|value| value.len() > 128)
+    {
+        return Err(ApiError::unprocessable("expected_fingerprint is too long"));
+    }
+    let mutation = ldap
+        .policy
+        .mutate(&username, true, payload.expected_fingerprint.as_deref())
+        .map_err(policy_error)?;
+    ldap.apply_mutation(mutation.allowed_users, mutation.fingerprint.clone());
+    Ok(Json(AdminUserAddResult {
+        ok: true,
+        username,
+        policy_state: "allowed".to_string(),
+        restart_required: false,
+        fingerprint: mutation.fingerprint,
+    }))
+}
+
+pub async fn remove_user(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+    Path(username): Path<String>,
+    payload: Option<Json<AdminUserMutation>>,
+) -> Result<Json<AdminUserRemovalResult>, ApiError> {
+    identity.require_admin(state.ldap_enabled())?;
+    let ldap = state
+        .ldap
+        .as_ref()
+        .ok_or_else(|| ApiError::forbidden("Administrator access denied"))?;
+    let username = normalize_username(&username)?;
+    if ldap
+        .config
+        .admin_users
+        .iter()
+        .any(|admin| admin.to_lowercase() == username)
+    {
+        return Err(ApiError::conflict("Administrator users cannot be removed"));
+    }
+    let expected = payload
+        .as_ref()
+        .and_then(|Json(payload)| payload.expected_fingerprint.as_deref());
+    let mutation = ldap
+        .policy
+        .mutate(&username, false, expected)
+        .map_err(policy_error)?;
+    ldap.apply_mutation(mutation.allowed_users, mutation.fingerprint.clone());
+    Ok(Json(AdminUserRemovalResult {
+        ok: true,
+        username,
+        policy_state: "removed".to_string(),
+        restart_required: false,
+        revoked_sessions: 0,
+        fingerprint: mutation.fingerprint,
+    }))
+}
+
+pub async fn activity(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+    RawQuery(raw): RawQuery,
+) -> Result<Json<AdminActivityResponse>, ApiError> {
+    identity.require_admin(state.ldap_enabled())?;
+    let params = parse_query(raw.as_deref());
+    let limit = parse_range(&params, "limit", 100, 1, 500)?;
+    let before_id = parse_optional_range(&params, "before_id", 1, i64::MAX)?;
+    let status_code = parse_optional_range(&params, "status_code", 100, 599)?;
+    let username = trimmed_param(&params, "username");
+    let path = trimmed_param(&params, "path");
+    let search = trimmed_param(&params, "search");
+    let since = params
+        .get("since")
+        .and_then(|values| values.first())
+        .cloned();
+    let items = state
+        .store
+        .list_audit(
+            username.as_deref(),
+            since.as_deref(),
+            limit,
+            path.as_deref(),
+            status_code,
+            search.as_deref(),
+            before_id,
+        )
+        .await?;
+    let next_before_id = if items.len() as i64 == limit {
+        items.last().map(|event| event.id)
+    } else {
+        None
+    };
+    Ok(Json(AdminActivityResponse {
+        items,
+        next_before_id,
+        observed_at: epoch_seconds(),
+    }))
+}
+
+pub async fn queries(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+) -> Result<Json<AdminQueriesResponse>, ApiError> {
+    identity.require_admin(state.ldap_enabled())?;
+    Ok(Json(AdminQueriesResponse {
+        items: state.queries.list(),
+        observed_at: epoch_seconds(),
+    }))
+}
+
+pub async fn presence(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+) -> Result<Json<AdminPresenceResponse>, ApiError> {
+    identity.require_admin(state.ldap_enabled())?;
+    Ok(Json(AdminPresenceResponse {
+        items: state.presence.list(),
+        stale_after_seconds: crate::presence::PRESENCE_TTL.as_secs() as i64,
+        observed_at: epoch_seconds(),
+    }))
+}
+
+pub async fn retention(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+    RawQuery(raw): RawQuery,
+) -> Result<Json<AdminRetention>, ApiError> {
+    identity.require_admin(state.ldap_enabled())?;
+    let params = parse_query(raw.as_deref());
+    let older_than_days = parse_range(
+        &params,
+        "older_than_days",
+        30,
+        MIN_RETENTION_DAYS,
+        MAX_RETENTION_DAYS,
+    )?;
+    let cutoff = (Utc::now() - Duration::days(older_than_days))
+        .to_rfc3339_opts(chrono::SecondsFormat::Micros, false);
+    let eligible = state.store.count_audit_before(&cutoff).await?;
+    Ok(Json(AdminRetention {
+        older_than_days,
+        minimum_age_days: MIN_RETENTION_DAYS,
+        eligible_count: eligible,
+        observed_at: epoch_seconds(),
+    }))
+}
+
+pub async fn purge(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+    Json(payload): Json<PurgeRequest>,
+) -> Result<Json<AdminPurgeResult>, ApiError> {
+    identity.require_admin(state.ldap_enabled())?;
+    if !(MIN_RETENTION_DAYS..=MAX_RETENTION_DAYS).contains(&payload.older_than_days) {
+        return Err(crate::api::validation_error(
+            "older_than_days",
+            &format!("Input should be between {MIN_RETENTION_DAYS} and {MAX_RETENTION_DAYS}"),
+        ));
+    }
+    if payload.confirmation != "PURGE" {
+        return Err(ApiError::bad_request("Type PURGE to confirm audit cleanup"));
+    }
+    let cutoff = (Utc::now() - Duration::days(payload.older_than_days))
+        .to_rfc3339_opts(chrono::SecondsFormat::Micros, false);
+    let deleted = state.store.purge_audit(&cutoff).await?;
+    Ok(Json(AdminPurgeResult {
+        deleted,
+        older_than_days: payload.older_than_days,
+        observed_at: epoch_seconds(),
+    }))
+}
+
+fn normalize_username(username: &str) -> Result<String, ApiError> {
+    let normalized = username.trim().to_lowercase();
+    if !valid_username(&normalized) {
+        return Err(ApiError::bad_request("Invalid LDAP username"));
+    }
+    Ok(normalized)
+}
+
+fn policy_error(error: crate::auth::PolicyError) -> ApiError {
+    match error {
+        crate::auth::PolicyError::Conflict(message) => ApiError::conflict(message),
+        crate::auth::PolicyError::Unavailable(message)
+        | crate::auth::PolicyError::Invalid(message) => ApiError::service_unavailable(message),
+    }
+}
+
+fn parse_query(raw: Option<&str>) -> HashMap<String, Vec<String>> {
+    let mut params: HashMap<String, Vec<String>> = HashMap::new();
+    if let Some(raw) = raw {
+        for (key, value) in url::form_urlencoded::parse(raw.as_bytes()) {
+            params
+                .entry(key.into_owned())
+                .or_default()
+                .push(value.into_owned());
+        }
+    }
+    params
+}
+
+fn trimmed_param(params: &HashMap<String, Vec<String>>, key: &str) -> Option<String> {
+    params
+        .get(key)
+        .and_then(|values| values.first())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn parse_range(
+    params: &HashMap<String, Vec<String>>,
+    key: &str,
+    default: i64,
+    minimum: i64,
+    maximum: i64,
+) -> Result<i64, ApiError> {
+    let Some(value) = params.get(key).and_then(|values| values.first()) else {
+        return Ok(default);
+    };
+    let parsed = value.parse::<i64>().map_err(|_| {
+        crate::api::validation_error(
+            key,
+            &format!("Input should be between {minimum} and {maximum}"),
+        )
+    })?;
+    if parsed < minimum || parsed > maximum {
+        return Err(crate::api::validation_error(
+            key,
+            &format!("Input should be between {minimum} and {maximum}"),
+        ));
+    }
+    Ok(parsed)
+}
+
+fn parse_optional_range(
+    params: &HashMap<String, Vec<String>>,
+    key: &str,
+    minimum: i64,
+    maximum: i64,
+) -> Result<Option<i64>, ApiError> {
+    let Some(value) = params.get(key).and_then(|values| values.first()) else {
+        return Ok(None);
+    };
+    let parsed = value.parse::<i64>().map_err(|_| {
+        crate::api::validation_error(
+            key,
+            &format!("Input should be between {minimum} and {maximum}"),
+        )
+    })?;
+    if parsed < minimum || parsed > maximum {
+        return Err(crate::api::validation_error(
+            key,
+            &format!("Input should be between {minimum} and {maximum}"),
+        ));
+    }
+    Ok(Some(parsed))
+}
+
+#[allow(dead_code)]
+fn _value_anchor(_: Value) {}

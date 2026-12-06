@@ -2,7 +2,7 @@ Third-party software bundled with Lagun
 =======================================
 
 Lagun itself is MIT licensed (see LICENSE). The published wheel ships a
-pre-built JavaScript bundle in lagun/static/assets/, and the notices below
+pre-built JavaScript bundle in static/assets/, and the notices below
 cover every third-party package that bundle is built from.
 
 How this file is generated
@@ -24,14 +24,14 @@ runtime code at all. Listing an installed package that was not emitted is
 harmless; omitting an emitted one would not be.
 
 This run: 67 packages. 9 of them were positively identified
-inside lagun/static/assets/ by name, licence banner or version string, so the
+inside static/assets/ by name, licence banner or version string, so the
 committed bundle and this list were checked against each other instead of being
 assumed to agree:
 
     @codemirror/state, ag-grid-community, highlight.js, lucide-react, react,
     react-dom, react-syntax-highlighter, scheduler, zustand
 
-Vite copies frontend/public/ into lagun/static/ verbatim, so this file is
+Vite copies frontend/public/ into static/ verbatim, so this file is
 written to both paths and the two copies must stay byte-identical.
 
 Licence texts are reproduced verbatim from the installed packages. A package

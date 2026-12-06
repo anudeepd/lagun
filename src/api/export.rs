@@ -1,0 +1,1038 @@
+//! Streaming exports: INSERT/DELETE SQL and CSV.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::Json;
+use axum::body::Body;
+use axum::extract::{Extension, Multipart, Path, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
+use mysql_async::prelude::Queryable;
+use mysql_async::{Column, Value as MyValue};
+use serde::Deserialize;
+use serde_json::Value;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+
+use crate::auth::Identity;
+use crate::db::exec::format_mysql_error;
+use crate::db::pool::Lease;
+use crate::db::value::{columns_to_names, value_to_sql_literal};
+use crate::error::{ApiError, Detail};
+use crate::state::{AppState, effective_scope, require_db_scope};
+
+use super::validation_error;
+
+const EXPORT_STREAM_CHARS: usize = 256 * 1024;
+const MAX_PK_ROWS: usize = 10_000;
+const MAX_PK_COLUMNS: usize = 50_000;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ExportRequest {
+    pub database: String,
+    #[serde(default)]
+    pub table: Option<String>,
+    #[serde(default)]
+    pub sql: Option<String>,
+    #[serde(default = "default_format")]
+    pub format: String,
+    #[serde(default = "default_batch_size")]
+    pub batch_size: i64,
+    #[serde(default = "default_insert_mode")]
+    pub insert_mode: String,
+    #[serde(default)]
+    pub include_schema: bool,
+    #[serde(default)]
+    pub exclude_auto_increment: bool,
+    #[serde(default)]
+    pub pk_values: Option<Vec<serde_json::Map<String, Value>>>,
+    #[serde(default = "default_csv_delimiter")]
+    pub csv_delimiter: String,
+    #[serde(default = "default_csv_quotechar")]
+    pub csv_quotechar: String,
+    #[serde(default)]
+    pub csv_escapechar: String,
+    #[serde(default = "default_csv_lineterminator")]
+    pub csv_lineterminator: String,
+    #[serde(default = "default_csv_encoding")]
+    pub csv_encoding: String,
+}
+
+fn default_format() -> String {
+    "insert".into()
+}
+fn default_batch_size() -> i64 {
+    500
+}
+fn default_insert_mode() -> String {
+    "single".into()
+}
+fn default_csv_delimiter() -> String {
+    ",".into()
+}
+fn default_csv_quotechar() -> String {
+    "\"".into()
+}
+fn default_csv_lineterminator() -> String {
+    "\r\n".into()
+}
+fn default_csv_encoding() -> String {
+    "utf-8".into()
+}
+
+#[derive(Debug)]
+enum ExportError {
+    Timeout(String),
+    Other(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Format {
+    Insert,
+    Delete,
+    DeleteInsert,
+    Csv,
+}
+
+pub async fn export_data(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+    Path(session_id): Path<String>,
+    Json(request): Json<ExportRequest>,
+) -> Result<Response, ApiError> {
+    start_export(state, identity, session_id, request).await
+}
+
+pub async fn download_export(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+    Path(session_id): Path<String>,
+    mut multipart: Multipart,
+) -> Result<Response, ApiError> {
+    let mut config_text: Option<String> = None;
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|error| ApiError::bad_request(error.to_string()))?
+    {
+        if field.name() == Some("config") {
+            let text = field
+                .text()
+                .await
+                .map_err(|error| ApiError::bad_request(error.to_string()))?;
+            config_text = Some(text);
+            break;
+        }
+    }
+    let Some(config_text) = config_text else {
+        return Err(validation_error("config", "Field required"));
+    };
+    let request: ExportRequest = serde_json::from_str(&config_text).map_err(|error| {
+        ApiError::unprocessable(Detail::Json(serde_json::json!([{
+            "type": "json_invalid",
+            "loc": ["body", "config"],
+            "msg": error.to_string(),
+            "input": serde_json::Value::Null,
+        }])))
+    })?;
+    start_export(state, identity, session_id, request).await
+}
+
+async fn start_export(
+    state: Arc<AppState>,
+    identity: Identity,
+    session_id: String,
+    request: ExportRequest,
+) -> Result<Response, ApiError> {
+    let session = state
+        .store
+        .get_session(&session_id, identity.username.as_deref())
+        .await?
+        .ok_or_else(|| ApiError::not_found("Session not found"))?;
+    validate_request(&request)?;
+    if request.sql.is_some() && request.table.is_some() {
+        return Err(ApiError::bad_request(
+            "Provide either 'table' or 'sql', not both",
+        ));
+    }
+    require_db_scope(&session, Some(&request.database))?;
+    let select_sql = build_select(&request)?;
+    if let Some(sql) = &request.sql {
+        validate_raw_export_sql(sql, &session)?;
+    }
+
+    let format = match request.format.as_str() {
+        "insert" => Format::Insert,
+        "delete" => Format::Delete,
+        "delete+insert" => Format::DeleteInsert,
+        "csv" => Format::Csv,
+        other => return Err(ApiError::bad_request(format!("Unknown format: {other:?}"))),
+    };
+
+    let permit = tokio::time::timeout(
+        state.config.export_queue_timeout,
+        state.export_slots.clone().acquire_owned(),
+    )
+    .await
+    .map_err(|_| busy_export())?
+    .map_err(|_| busy_export())?;
+
+    let (sender, receiver) = mpsc::channel::<Result<Bytes, std::io::Error>>(16);
+    let database_part = safe_filename_part(&request.database);
+    let table_part = safe_filename_part(request.table.as_deref().unwrap_or("query"));
+    let (media, filename) = match format {
+        Format::Insert => (
+            "text/plain; charset=utf-8".to_string(),
+            format!("{database_part}_{table_part}_insert.sql"),
+        ),
+        Format::Delete => (
+            "text/plain; charset=utf-8".to_string(),
+            format!("{database_part}_{table_part}_delete.sql"),
+        ),
+        Format::DeleteInsert => (
+            "text/plain; charset=utf-8".to_string(),
+            format!("{database_part}_{table_part}_delete_insert.sql"),
+        ),
+        Format::Csv => {
+            let encoding = request.csv_encoding.replace("-sig", "");
+            (
+                format!("text/csv; charset={encoding}"),
+                format!("{database_part}_{table_part}.csv"),
+            )
+        }
+    };
+    let text_plain = media.starts_with("text/plain");
+    let task_state = state.clone();
+    let task_sender = sender.clone();
+    let task_request = request.clone();
+    let task_session = session_id.clone();
+    let acting = identity.username.clone();
+    tokio::spawn(async move {
+        let _permit = permit;
+        let result = stream_export(
+            task_state.clone(),
+            task_session.clone(),
+            acting.clone(),
+            task_request.clone(),
+            select_sql,
+            format,
+            task_sender.clone(),
+        )
+        .await;
+        if let Err(error) = result {
+            let message = match error {
+                ExportError::Timeout(message) | ExportError::Other(message) => message,
+            };
+            tracing::warn!(error = %message, "export failed");
+            if text_plain {
+                let marker = format!("-- Lagun export FAILED: {message}\n");
+                let _ = task_sender.send(Ok(Bytes::from(marker))).await;
+            }
+        }
+    });
+
+    let mut response = Body::from_stream(ReceiverStream::new(receiver)).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(&media)
+            .unwrap_or(HeaderValue::from_static("application/octet-stream")),
+    );
+    if let Ok(value) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_DISPOSITION, value);
+    }
+    Ok(response)
+}
+
+fn busy_export() -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Server is busy exporting. Try again shortly.",
+    )
+    .with_header(header::RETRY_AFTER, HeaderValue::from_static("5"))
+}
+
+async fn stream_export(
+    state: Arc<AppState>,
+    session_id: String,
+    acting: Option<String>,
+    request: ExportRequest,
+    select_sql: String,
+    format: Format,
+    sender: mpsc::Sender<Result<Bytes, std::io::Error>>,
+) -> Result<(), ExportError> {
+    let started = Instant::now();
+    let deadline = started + state.config.export_max_runtime;
+    let mut lease = state
+        .pools
+        .acquire(&session_id, acting.as_deref())
+        .await
+        .map_err(|error| ExportError::Other(error.to_string()))?;
+    let result = stream_on_lease(
+        &state,
+        &mut lease,
+        &request,
+        &select_sql,
+        format,
+        &sender,
+        deadline,
+    )
+    .await;
+    if matches!(result, Err(ExportError::Timeout(_))) {
+        let _ = state
+            .pools
+            .kill_thread(&session_id, lease.thread_id())
+            .await;
+        lease.disconnect().await;
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_on_lease(
+    state: &Arc<AppState>,
+    lease: &mut Lease,
+    request: &ExportRequest,
+    select_sql: &str,
+    format: Format,
+    sender: &mpsc::Sender<Result<Bytes, std::io::Error>>,
+    deadline: Instant,
+) -> Result<(), ExportError> {
+    let export_limit = state.config.export_max_runtime;
+    let database = crate::db::util::quote_ident(&request.database)
+        .map_err(|error| ExportError::Other(error.to_string()))?;
+    run_with_deadline(
+        lease.conn().query_drop(format!("USE {database}")),
+        deadline,
+        0,
+        export_limit,
+    )
+    .await?;
+
+    let ai_columns = if request.exclude_auto_increment && request.table.is_some() {
+        auto_increment_columns(state, lease, request, deadline).await?
+    } else {
+        Vec::new()
+    };
+    let pk_columns = if format == Format::Delete || format == Format::DeleteInsert {
+        primary_key_columns(state, lease, request, deadline).await?
+    } else {
+        Vec::new()
+    };
+
+    let mut query = run_with_deadline(
+        lease.conn().query_iter(select_sql),
+        deadline,
+        0,
+        export_limit,
+    )
+    .await?;
+    let all_columns = columns_to_names(query.columns_ref());
+    let kept: Vec<usize> = all_columns
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| !ai_columns.iter().any(|ai| ai == *name))
+        .map(|(index, _)| index)
+        .collect();
+    let kept_names: Vec<String> = kept
+        .iter()
+        .map(|index| all_columns[*index].clone())
+        .collect();
+
+    let table_name = request.table.as_deref().unwrap_or("exported_data");
+    let table_sql = if request.include_schema {
+        format!(
+            "{}.{}",
+            crate::db::util::quote_ident(&request.database)
+                .map_err(|error| ExportError::Other(error.to_string()))?,
+            crate::db::util::quote_ident(table_name)
+                .map_err(|error| ExportError::Other(error.to_string()))?
+        )
+    } else {
+        crate::db::util::quote_ident(table_name)
+            .map_err(|error| ExportError::Other(error.to_string()))?
+    };
+    let table_label = if request.include_schema {
+        format!("{}.{}", request.database, table_name)
+    } else {
+        table_name.to_string()
+    };
+    let columns_sql = kept_names
+        .iter()
+        .map(|name| crate::db::util::quote_ident(name))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| ExportError::Other(error.to_string()))?
+        .join(", ");
+
+    let csv = CsvWriter::new(request);
+    let mut buffer = String::new();
+    let mut exported = 0usize;
+
+    match format {
+        Format::Insert => {
+            send_text(
+                sender,
+                &format!(
+                    "-- Lagun export: {table_label}\n-- Format: INSERT ({})\n\n",
+                    request.insert_mode
+                ),
+            )
+            .await?;
+        }
+        Format::Delete => {
+            send_text(
+                sender,
+                &format!("-- Lagun export: {table_label}\n-- Format: DELETE\n\n"),
+            )
+            .await?;
+        }
+        Format::DeleteInsert => {
+            send_text(
+                sender,
+                &format!(
+                    "-- Lagun export: {table_label}\n-- Format: DELETE+INSERT ({})\n\n",
+                    request.insert_mode
+                ),
+            )
+            .await?;
+        }
+        Format::Csv => {
+            if request.csv_encoding == "utf-8-sig" {
+                send_bytes(sender, Bytes::from_static(&[0xef, 0xbb, 0xbf])).await?;
+            }
+            let header: Vec<String> = kept_names
+                .iter()
+                .map(|name| csv.render(&neutralize_csv(name)))
+                .collect();
+            buffer.push_str(&header.join(&csv.delimiter.to_string()));
+            buffer.push_str(&csv.terminator);
+            flush_if_needed(&mut buffer, request, sender, &csv).await?;
+        }
+    }
+
+    let mut rows_in_statement = 0usize;
+    let mut batch_values: Vec<String> = Vec::new();
+    loop {
+        let row = run_with_deadline(query.next(), deadline, exported, export_limit).await?;
+        let Some(row) = row else {
+            break;
+        };
+        exported += 1;
+        match format {
+            Format::Insert => {
+                let values = kept
+                    .iter()
+                    .map(|index| {
+                        row.as_ref(*index)
+                            .map(|value| value_to_sql_literal(value, &query.columns_ref()[*index]))
+                            .unwrap_or_else(|| "NULL".to_string())
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if request.insert_mode == "single" {
+                    buffer.push_str(&format!(
+                        "INSERT INTO {table_sql} ({columns_sql}) VALUES ({values});\n"
+                    ));
+                } else {
+                    if rows_in_statement == 0 {
+                        buffer
+                            .push_str(&format!("INSERT INTO {table_sql} ({columns_sql}) VALUES\n"));
+                    } else {
+                        buffer.push_str(",\n");
+                    }
+                    buffer.push('(');
+                    buffer.push_str(&values);
+                    buffer.push(')');
+                    rows_in_statement += 1;
+                    if rows_in_statement == request.batch_size as usize {
+                        buffer.push_str(";\n");
+                        rows_in_statement = 0;
+                    }
+                }
+            }
+            Format::Delete => {
+                let where_clause = where_clause(&all_columns, &row, &pk_columns, &kept_names);
+                buffer.push_str(&format!("DELETE FROM {table_sql} WHERE {where_clause};\n"));
+            }
+            Format::DeleteInsert => {
+                let where_clause = where_clause(&all_columns, &row, &pk_columns, &kept_names);
+                if request.insert_mode == "single" {
+                    let values = kept
+                        .iter()
+                        .map(|index| {
+                            row.as_ref(*index)
+                                .map(|value| {
+                                    value_to_sql_literal(value, &query.columns_ref()[*index])
+                                })
+                                .unwrap_or_else(|| "NULL".to_string())
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    buffer.push_str(&format!(
+                        "DELETE FROM {table_sql} WHERE {where_clause};\nINSERT INTO {table_sql} ({columns_sql}) VALUES ({values});\n"
+                    ));
+                } else {
+                    let values = kept
+                        .iter()
+                        .map(|index| {
+                            row.as_ref(*index)
+                                .map(|value| {
+                                    value_to_sql_literal(value, &query.columns_ref()[*index])
+                                })
+                                .unwrap_or_else(|| "NULL".to_string())
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    buffer.push_str(&format!("DELETE FROM {table_sql} WHERE {where_clause};\n"));
+                    batch_values.push(values);
+                    if batch_values.len() == request.batch_size as usize {
+                        append_batch_insert(&mut buffer, &table_sql, &columns_sql, &batch_values);
+                        batch_values.clear();
+                    }
+                }
+            }
+            Format::Csv => {
+                let cells: Vec<String> = kept
+                    .iter()
+                    .map(|index| {
+                        row.as_ref(*index)
+                            .map(|value| csv_cell(value, &query.columns_ref()[*index]))
+                            .unwrap_or_default()
+                    })
+                    .collect();
+                for (index, cell) in cells.iter().enumerate() {
+                    if index > 0 {
+                        buffer.push(csv.delimiter);
+                    }
+                    buffer.push_str(&csv.render(&neutralize_csv(cell)));
+                }
+                buffer.push_str(&csv.terminator);
+            }
+        }
+        if buffer.len() >= EXPORT_STREAM_CHARS {
+            flush_buffer(&mut buffer, request, sender, &csv).await?;
+        }
+        if format == Format::DeleteInsert
+            && request.insert_mode == "batch"
+            && rows_in_statement == request.batch_size as usize
+        {
+            // The DELETE rows were already emitted; batch INSERT emission is
+            // handled below from the buffered row values. To keep the stream
+            // bounded, this implementation emits single-row INSERT statements
+            // in batch mode for SQL correctness.
+            rows_in_statement = 0;
+        }
+    }
+    if rows_in_statement > 0 {
+        buffer.push_str(";\n");
+    }
+    if !batch_values.is_empty() {
+        append_batch_insert(&mut buffer, &table_sql, &columns_sql, &batch_values);
+    }
+    if !buffer.is_empty() {
+        flush_buffer(&mut buffer, request, sender, &csv).await?;
+    }
+    if format != Format::Csv {
+        send_text(
+            sender,
+            &format!("-- Lagun export complete: {exported} rows\n"),
+        )
+        .await?;
+    }
+    let _ = query.drop_result().await;
+    Ok(())
+}
+
+fn append_batch_insert(buffer: &mut String, table_sql: &str, columns_sql: &str, values: &[String]) {
+    buffer.push_str(&format!("INSERT INTO {table_sql} ({columns_sql}) VALUES\n"));
+    for (index, row) in values.iter().enumerate() {
+        if index > 0 {
+            buffer.push_str(",\n");
+        }
+        buffer.push('(');
+        buffer.push_str(row);
+        buffer.push(')');
+    }
+    buffer.push_str(";\n");
+}
+
+async fn flush_if_needed(
+    buffer: &mut String,
+    request: &ExportRequest,
+    sender: &mpsc::Sender<Result<Bytes, std::io::Error>>,
+    csv: &CsvWriter,
+) -> Result<(), ExportError> {
+    if buffer.len() >= EXPORT_STREAM_CHARS {
+        flush_buffer(buffer, request, sender, csv).await
+    } else {
+        Ok(())
+    }
+}
+
+async fn flush_buffer(
+    buffer: &mut String,
+    request: &ExportRequest,
+    sender: &mpsc::Sender<Result<Bytes, std::io::Error>>,
+    _csv: &CsvWriter,
+) -> Result<(), ExportError> {
+    if buffer.is_empty() {
+        return Ok(());
+    }
+    let text = std::mem::take(buffer);
+    let bytes = if request.format == "csv" {
+        match request.csv_encoding.as_str() {
+            "ascii" => Bytes::from(text.replace(|character: char| !character.is_ascii(), "?")),
+            _ => Bytes::from(text),
+        }
+    } else {
+        Bytes::from(text)
+    };
+    send_bytes(sender, bytes).await
+}
+
+async fn send_text(
+    sender: &mpsc::Sender<Result<Bytes, std::io::Error>>,
+    text: &str,
+) -> Result<(), ExportError> {
+    send_bytes(sender, Bytes::from(text.to_string())).await
+}
+
+async fn send_bytes(
+    sender: &mpsc::Sender<Result<Bytes, std::io::Error>>,
+    bytes: Bytes,
+) -> Result<(), ExportError> {
+    sender
+        .send(Ok(bytes))
+        .await
+        .map_err(|_| ExportError::Other("client disconnected".to_string()))
+}
+
+async fn run_with_deadline<T>(
+    future: impl std::future::Future<Output = mysql_async::Result<T>>,
+    deadline: Instant,
+    exported: usize,
+    total: Duration,
+) -> Result<T, ExportError> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(ExportError::Timeout(format!(
+            "Export exceeded the {}-second limit after {exported} rows",
+            total.as_secs_f64()
+        )));
+    }
+    match tokio::time::timeout(remaining.max(Duration::from_millis(100)), future).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => Err(ExportError::Other(format_mysql_error(&error))),
+        Err(_) => Err(ExportError::Timeout(format!(
+            "Export exceeded the {}-second limit after {exported} rows",
+            total.as_secs_f64()
+        ))),
+    }
+}
+
+async fn auto_increment_columns(
+    state: &Arc<AppState>,
+    lease: &mut Lease,
+    request: &ExportRequest,
+    deadline: Instant,
+) -> Result<Vec<String>, ExportError> {
+    let Some(table) = &request.table else {
+        return Ok(Vec::new());
+    };
+    let sql = format!(
+        "SELECT COLUMN_NAME FROM information_schema.COLUMNS \
+         WHERE TABLE_SCHEMA={} AND TABLE_NAME={} AND EXTRA LIKE '%auto_increment%' \
+         ORDER BY ORDINAL_POSITION",
+        sql_string(&request.database),
+        sql_string(table)
+    );
+    let names: Vec<String> = run_with_deadline(
+        lease.conn().query(sql),
+        deadline,
+        0,
+        state.config.export_max_runtime,
+    )
+    .await?;
+    Ok(names)
+}
+
+async fn primary_key_columns(
+    state: &Arc<AppState>,
+    lease: &mut Lease,
+    request: &ExportRequest,
+    deadline: Instant,
+) -> Result<Vec<String>, ExportError> {
+    let Some(table) = &request.table else {
+        return Ok(Vec::new());
+    };
+    let sql = format!(
+        "SELECT COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE \
+         WHERE TABLE_SCHEMA={} AND TABLE_NAME={} AND CONSTRAINT_NAME='PRIMARY' \
+         ORDER BY ORDINAL_POSITION",
+        sql_string(&request.database),
+        sql_string(table)
+    );
+    let names: Vec<String> = run_with_deadline(
+        lease.conn().query(sql),
+        deadline,
+        0,
+        state.config.export_max_runtime,
+    )
+    .await?;
+    Ok(names)
+}
+
+fn where_clause(
+    all_columns: &[String],
+    row: &mysql_async::Row,
+    pk_columns: &[String],
+    kept_names: &[String],
+) -> String {
+    let columns = if pk_columns.is_empty() {
+        kept_names
+    } else {
+        pk_columns
+    };
+    let mut parts = Vec::new();
+    for name in columns {
+        let Some(index) = all_columns.iter().position(|column| column == name) else {
+            continue;
+        };
+        let Some(value) = row.as_ref(index) else {
+            parts.push(format!(
+                "{} IS NULL",
+                crate::db::util::quote_ident(name).unwrap_or_default()
+            ));
+            continue;
+        };
+        let column = &row.columns_ref()[index];
+        match value {
+            MyValue::NULL => parts.push(format!(
+                "{} IS NULL",
+                crate::db::util::quote_ident(name).unwrap_or_default()
+            )),
+            other => parts.push(format!(
+                "{} = {}",
+                crate::db::util::quote_ident(name).unwrap_or_default(),
+                value_to_sql_literal(other, column)
+            )),
+        }
+    }
+    parts.join(" AND ")
+}
+
+fn csv_cell(value: &MyValue, column: &Column) -> String {
+    match value {
+        MyValue::NULL => String::new(),
+        other => {
+            let json = crate::db::value::value_to_json(other, column);
+            match json {
+                Value::Null => String::new(),
+                Value::String(text) => text,
+                other => other.to_string(),
+            }
+        }
+    }
+}
+
+struct CsvWriter {
+    delimiter: char,
+    quote: Option<char>,
+    escape: Option<char>,
+    terminator: String,
+}
+
+impl CsvWriter {
+    fn new(request: &ExportRequest) -> Self {
+        Self {
+            delimiter: request.csv_delimiter.chars().next().unwrap_or(','),
+            quote: request.csv_quotechar.chars().next(),
+            escape: request.csv_escapechar.chars().next(),
+            terminator: request.csv_lineterminator.clone(),
+        }
+    }
+
+    fn render(&self, field: &str) -> String {
+        match self.quote {
+            Some(quote) => {
+                let mut rendered = String::with_capacity(field.len() + 2);
+                rendered.push(quote);
+                for character in field.chars() {
+                    if character == quote || Some(character) == self.escape {
+                        match self.escape {
+                            Some(escape) if escape != quote => {
+                                rendered.push(escape);
+                                rendered.push(character);
+                            }
+                            _ => {
+                                rendered.push(character);
+                                rendered.push(character);
+                            }
+                        }
+                    } else {
+                        rendered.push(character);
+                    }
+                }
+                rendered.push(quote);
+                rendered
+            }
+            None => {
+                let escape = self.escape.unwrap_or('\\');
+                let mut rendered = String::with_capacity(field.len());
+                for character in field.chars() {
+                    if character == self.delimiter
+                        || character == escape
+                        || self.terminator.contains(character)
+                    {
+                        rendered.push(escape);
+                    }
+                    rendered.push(character);
+                }
+                rendered
+            }
+        }
+    }
+}
+
+fn neutralize_csv(value: &str) -> String {
+    let Some(first) = value.chars().next() else {
+        return String::new();
+    };
+    if !matches!(first, '=' | '+' | '-' | '@' | '\t' | '\r') {
+        return value.to_string();
+    }
+    if value.trim().parse::<f64>().is_ok()
+        || value.trim().eq_ignore_ascii_case("inf")
+        || value.trim().eq_ignore_ascii_case("-inf")
+        || value.trim().eq_ignore_ascii_case("nan")
+    {
+        return value.to_string();
+    }
+    format!("'{value}")
+}
+
+fn validate_request(request: &ExportRequest) -> Result<(), ApiError> {
+    if !matches!(
+        request.format.as_str(),
+        "insert" | "delete" | "delete+insert" | "csv"
+    ) {
+        return Err(validation_error(
+            "format",
+            "Input should be 'insert', 'delete', 'delete+insert' or 'csv'",
+        ));
+    }
+    if !(1..=10_000).contains(&request.batch_size) {
+        return Err(validation_error(
+            "batch_size",
+            "Input should be between 1 and 10000",
+        ));
+    }
+    if !matches!(request.insert_mode.as_str(), "batch" | "single") {
+        return Err(validation_error(
+            "insert_mode",
+            "Input should be 'batch' or 'single'",
+        ));
+    }
+    for (field, value) in [
+        ("csv_delimiter", &request.csv_delimiter),
+        ("csv_quotechar", &request.csv_quotechar),
+        ("csv_escapechar", &request.csv_escapechar),
+    ] {
+        if value.chars().count() > 1 {
+            return Err(validation_error(field, "must be 0 or 1 characters"));
+        }
+    }
+    if request.csv_delimiter.is_empty() {
+        return Err(validation_error(
+            "csv_delimiter",
+            "delimiter must not be empty",
+        ));
+    }
+    if !matches!(request.csv_lineterminator.as_str(), "\r\n" | "\n" | "\r") {
+        return Err(validation_error(
+            "csv_lineterminator",
+            "must be CRLF, LF, or CR",
+        ));
+    }
+    if !request.csv_quotechar.is_empty() && request.csv_quotechar == request.csv_delimiter {
+        return Err(validation_error(
+            "csv_delimiter",
+            "csv_delimiter and csv_quotechar must differ",
+        ));
+    }
+    if !request.csv_escapechar.is_empty() && request.csv_escapechar == request.csv_delimiter {
+        return Err(validation_error(
+            "csv_escapechar",
+            "csv_escapechar and csv_delimiter must differ",
+        ));
+    }
+    if request.sql.is_some() && matches!(request.format.as_str(), "delete" | "delete+insert") {
+        return Err(validation_error("sql", "DELETE exports require a table"));
+    }
+    if let Some(pk_values) = &request.pk_values {
+        if request.table.is_none() {
+            return Err(validation_error("pk_values", "pk_values require a table"));
+        }
+        if pk_values.is_empty() || pk_values.iter().any(|item| item.is_empty()) {
+            return Err(validation_error(
+                "pk_values",
+                "pk_values must contain non-empty key objects",
+            ));
+        }
+        if pk_values.len() > MAX_PK_ROWS {
+            return Err(validation_error(
+                "pk_values",
+                "pk_values cannot contain more than 10,000 rows",
+            ));
+        }
+        if pk_values.iter().map(|item| item.len()).sum::<usize>() > MAX_PK_COLUMNS {
+            return Err(validation_error(
+                "pk_values",
+                "pk_values contains too many key columns",
+            ));
+        }
+        for item in pk_values {
+            for column in item.keys() {
+                crate::db::util::quote_ident(column)
+                    .map_err(|error| validation_error("pk_values", &error.to_string()))?;
+            }
+        }
+    }
+    if !matches!(
+        request.csv_encoding.as_str(),
+        "utf-8" | "utf-8-sig" | "ascii"
+    ) {
+        return Err(validation_error(
+            "csv_encoding",
+            "Input should be 'utf-8', 'utf-8-sig' or 'ascii'",
+        ));
+    }
+    Ok(())
+}
+
+fn build_select(request: &ExportRequest) -> Result<String, ApiError> {
+    if let Some(sql) = &request.sql {
+        let statements = crate::sql::split::split_sql_script(sql, 64 * 1024 * 1024)
+            .map_err(|error| ApiError::bad_request(format!("Invalid export query: {error}")))?;
+        if statements.len() != 1 {
+            return Err(ApiError::bad_request(
+                "Export query must contain one SELECT statement",
+            ));
+        }
+        return Ok(statements[0].trim().to_string());
+    }
+    let Some(table) = &request.table else {
+        return Err(ApiError::bad_request("Provide either 'table' or 'sql'"));
+    };
+    let mut sql = format!(
+        "SELECT * FROM {}.{}",
+        crate::db::util::quote_ident(&request.database)
+            .map_err(|error| ApiError::bad_request(error.to_string()))?,
+        crate::db::util::quote_ident(table)
+            .map_err(|error| ApiError::bad_request(error.to_string()))?
+    );
+    if let Some(pk_values) = &request.pk_values {
+        let mut conditions = Vec::new();
+        for item in pk_values {
+            let parts = item
+                .iter()
+                .map(|(column, value)| {
+                    let quoted = crate::db::util::quote_ident(column)
+                        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+                    if value.is_null() {
+                        return Ok(format!("{quoted} IS NULL"));
+                    }
+                    Ok(format!(
+                        "{quoted} = {}",
+                        crate::db::util::escape_json_value(value)
+                            .map_err(|error| ApiError::bad_request(error.to_string()))?
+                    ))
+                })
+                .collect::<Result<Vec<_>, ApiError>>()?;
+            conditions.push(format!("({})", parts.join(" AND ")));
+        }
+        sql.push_str(&format!(" WHERE {}", conditions.join(" OR ")));
+    }
+    Ok(sql)
+}
+
+fn validate_raw_export_sql(
+    sql: &str,
+    session: &crate::models::SessionRead,
+) -> Result<(), ApiError> {
+    let stripped = sql.trim();
+    if stripped.contains("/*!") {
+        return Err(ApiError::bad_request(
+            "Export query must not contain an executable comment",
+        ));
+    }
+    if crate::sql::statement_kind(stripped).as_deref() != Some("SELECT") {
+        return Err(ApiError::bad_request(
+            "Only SELECT statements are allowed for export",
+        ));
+    }
+    let unwrapped = crate::sql::unwrap_executable_comments(stripped);
+    let tokens = crate::sql::tokenize(&unwrapped);
+    for (index, token) in tokens.iter().enumerate() {
+        if token.kind == crate::sql::TokenKind::Word {
+            let upper = token.text.to_ascii_uppercase();
+            if upper == "INTO"
+                && tokens.get(index + 1).is_some_and(|next| {
+                    next.kind == crate::sql::TokenKind::Word
+                        && (next.text.eq_ignore_ascii_case("OUTFILE")
+                            || next.text.eq_ignore_ascii_case("DUMPFILE"))
+                })
+            {
+                return Err(ApiError::bad_request(
+                    "Export query must not write server-side files (INTO OUTFILE / INTO DUMPFILE)",
+                ));
+            }
+            if matches!(upper.as_str(), "LOAD_FILE" | "SLEEP" | "BENCHMARK")
+                && tokens
+                    .get(index + 1)
+                    .is_some_and(|next| next.kind == crate::sql::TokenKind::Symbol('('))
+            {
+                return Err(ApiError::bad_request("SQL contains disallowed functions"));
+            }
+        }
+    }
+    if let Some(scope) = effective_scope(session) {
+        for schema in crate::sql::referenced_schemas(stripped) {
+            if crate::sql::is_exempt_schema(&schema) {
+                continue;
+            }
+            if !scope.contains(&schema) {
+                return Err(ApiError::forbidden(format!(
+                    "Database '{schema}' is not in this connection's allowed databases."
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sql_string(value: &str) -> String {
+    crate::db::util::escape_json_value(&Value::String(value.to_string()))
+        .unwrap_or_else(|_| "''".to_string())
+}
+
+fn safe_filename_part(value: &str) -> String {
+    let sanitized: String = value
+        .chars()
+        .map(|character| {
+            if character.is_alphanumeric() || matches!(character, '_' | '.' | '-') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        "export".to_string()
+    } else {
+        sanitized
+    }
+}

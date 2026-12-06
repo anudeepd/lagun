@@ -1,0 +1,176 @@
+//! Shared application state.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use crate::audit::AuditSink;
+use crate::auth::LdapRuntime;
+use crate::config::Config;
+use crate::crypto::Crypto;
+use crate::db::pool::PoolRegistry;
+use crate::error::ApiError;
+use crate::presence::PresenceRegistry;
+use crate::query_registry::QueryRegistry;
+use crate::store::Store;
+
+pub struct AppState {
+    pub config: Arc<Config>,
+    pub store: Store,
+    pub crypto: Crypto,
+    pub pools: Arc<PoolRegistry>,
+    pub presence: Arc<PresenceRegistry>,
+    pub queries: Arc<QueryRegistry>,
+    pub export_slots: Arc<tokio::sync::Semaphore>,
+    pub audit: Arc<AuditSink>,
+    pub ldap: Option<Arc<LdapRuntime>>,
+    pub ready: AtomicBool,
+    pub started: Instant,
+    reaper: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl AppState {
+    pub async fn new(config: Arc<Config>) -> anyhow::Result<Arc<Self>> {
+        let crypto = Crypto::new(config.crypto.clone());
+        let store = Store::open(&config.db_path, crypto.clone(), config.sqlite_busy).await?;
+        let ldap = match &config.ldap {
+            Some(ldap_config) => Some(LdapRuntime::load(ldap_config.clone()).map_err(|error| {
+                anyhow::anyhow!(
+                    "Invalid LAGUN_LDAP_CONFIG at {}: {error}",
+                    ldap_config.config_path.display()
+                )
+            })?),
+            None => None,
+        };
+        if let Some(ldap_config) = &config.ldap {
+            crate::connections::sync_connections_config(
+                ldap_config.connections_config.as_deref(),
+                &store,
+                &crypto,
+            )
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "Invalid LAGUN_CONNECTIONS_CONFIG at {}: {error}",
+                    ldap_config
+                        .connections_config
+                        .as_deref()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_default()
+                )
+            })?;
+        }
+        let export_concurrency = config.export_max_concurrency;
+        let pools = PoolRegistry::new(config.clone(), store.clone());
+        let reaper = pools.start_reaper();
+        let audit = AuditSink::start(store.clone(), config.clone());
+        Ok(Arc::new(Self {
+            config,
+            store,
+            crypto,
+            pools,
+            presence: PresenceRegistry::new(),
+            queries: QueryRegistry::new(),
+            export_slots: Arc::new(tokio::sync::Semaphore::new(export_concurrency)),
+            audit,
+            ldap,
+            ready: AtomicBool::new(true),
+            started: Instant::now(),
+            reaper: parking_lot::Mutex::new(Some(reaper)),
+        }))
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+
+    pub fn ldap_enabled(&self) -> bool {
+        self.ldap.is_some()
+    }
+
+    pub async fn shutdown(&self) {
+        self.ready.store(false, Ordering::Release);
+        if let Some(handle) = self.reaper.lock().take() {
+            handle.abort();
+        }
+        self.pools.close_all().await;
+        self.audit.shutdown().await;
+        self.store.close().await;
+    }
+}
+
+/// The databases a session may touch. `None` means unrestricted.
+pub fn effective_scope(session: &crate::models::SessionRead) -> Option<HashSet<String>> {
+    let chosen: HashSet<String> = session.selected_databases.iter().cloned().collect();
+    let ceiling: HashSet<String> = if session.managed {
+        session.managed_selected_databases.iter().cloned().collect()
+    } else {
+        HashSet::new()
+    };
+    if ceiling.is_empty() {
+        return if chosen.is_empty() {
+            None
+        } else {
+            Some(chosen)
+        };
+    }
+    if chosen.is_empty() {
+        Some(ceiling)
+    } else {
+        Some(chosen.intersection(&ceiling).cloned().collect())
+    }
+}
+
+pub fn outside_ceiling(session: &crate::models::SessionRead, databases: &[String]) -> Vec<String> {
+    if !session.managed {
+        return Vec::new();
+    }
+    let ceiling: HashSet<&String> = session.managed_selected_databases.iter().collect();
+    databases
+        .iter()
+        .filter(|database| !ceiling.contains(database))
+        .cloned()
+        .collect()
+}
+
+pub fn require_db_scope(
+    session: &crate::models::SessionRead,
+    database: Option<&str>,
+) -> Result<(), ApiError> {
+    let Some(database) = database.filter(|value| !value.is_empty()) else {
+        return Ok(());
+    };
+    if let Some(scope) = effective_scope(session)
+        && !scope.contains(database)
+    {
+        return Err(ApiError::forbidden(format!(
+            "Database '{database}' is not in this connection's allowed databases."
+        )));
+    }
+    Ok(())
+}
+
+pub fn filter_databases(
+    session: &crate::models::SessionRead,
+    databases: Vec<String>,
+) -> Vec<String> {
+    match effective_scope(session) {
+        None => databases,
+        Some(scope) => databases
+            .into_iter()
+            .filter(|database| scope.contains(database))
+            .collect(),
+    }
+}
+
+pub fn is_default_database_in_scope(
+    session: &crate::models::SessionRead,
+    default_database: Option<&str>,
+) -> bool {
+    match (default_database, effective_scope(session)) {
+        (None, _) => true,
+        (Some(database), None) => !database.is_empty(),
+        (Some(database), Some(scope)) => database.is_empty() || scope.contains(database),
+    }
+}

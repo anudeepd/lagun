@@ -10,6 +10,11 @@ ldap:
         - alice
         - bob
 proxy:
+    # Standalone reverse-proxy mode. Point LDAPGate at the Lagun binary.
+    listen_host: 127.0.0.1
+    listen_port: 9000
+    backend_url: http://127.0.0.1:8080
+    user_header: X-Forwarded-User
     secret_key: replace-with-at-least-32-random-characters
     # Absolute LDAP session lifetime in seconds. Must be at least idle_timeout.
     session_ttl: 43200

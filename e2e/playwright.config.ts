@@ -23,10 +23,14 @@ export default defineConfig({
     },
   ],
   webServer: {
-    command: 'uv run lagun serve --port 8080 --no-open',
+    command: './target/release/lagun serve --port 8080 --no-open',
     port: 8080,
     reuseExistingServer: true,
     cwd: '..',
-    env: { NODE_OPTIONS: '--no-warnings' },
+    env: {
+      NODE_OPTIONS: '--no-warnings',
+      LAGUN_DB: 'e2e/.lagun-e2e.db',
+      LAGUN_DISABLE_KEYRING: '1',
+    },
   },
 })

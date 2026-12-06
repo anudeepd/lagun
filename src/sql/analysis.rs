@@ -1,0 +1,898 @@
+//! Token-based SQL analysis.
+
+use std::collections::BTreeSet;
+
+const RESULT_PRODUCING_KINDS: [&str; 4] = ["SELECT", "WITH", "TABLE", "VALUES"];
+const WRITE_KINDS: [&str; 5] = ["INSERT", "UPDATE", "DELETE", "REPLACE", "MERGE"];
+const TARGET_VERBS: [&str; 10] = [
+    "INSERT", "UPDATE", "DELETE", "REPLACE", "MERGE", "CREATE", "DROP", "ALTER", "TRUNCATE",
+    "RENAME",
+];
+const TABLE_REF_KEYWORDS: [&str; 17] = [
+    "FROM",
+    "JOIN",
+    "FROM",
+    "INTO",
+    "UPDATE",
+    "TABLE",
+    "TABLES",
+    "VIEW",
+    "TRIGGER",
+    "PROCEDURE",
+    "FUNCTION",
+    "EVENT",
+    "STRAIGHT_JOIN",
+    "TO",
+    "LOCK",
+    "LOAD",
+    "ON",
+];
+const INDEX_STATEMENT_WORDS: [&str; 2] = ["DROP", "CREATE"];
+const EXEMPT_SCHEMAS: [&str; 3] = ["information_schema", "performance_schema", "sys"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenKind {
+    Word,
+    Identifier,
+    String,
+    Number,
+    Symbol(char),
+}
+
+#[derive(Debug, Clone)]
+pub struct AnalysisToken {
+    pub text: String,
+    pub kind: TokenKind,
+    pub start: usize,
+    pub end: usize,
+    pub depth: usize,
+}
+
+impl AnalysisToken {
+    fn is_word(&self, expected: &str) -> bool {
+        self.kind == TokenKind::Word && self.text.eq_ignore_ascii_case(expected)
+    }
+
+    fn is_symbol(&self, expected: char) -> bool {
+        self.kind == TokenKind::Symbol(expected)
+    }
+}
+
+/// One lexical pass over a statement. Comments are skipped; executable
+/// comments have already been unwrapped by the caller.
+pub fn tokenize(sql: &str) -> Vec<AnalysisToken> {
+    let bytes = sql.as_bytes();
+    let mut tokens = Vec::new();
+    let mut index = 0usize;
+    let mut depth = 0usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte.is_ascii_whitespace() {
+            index += 1;
+            continue;
+        }
+        // Comments (ordinary and MySQL's `-- ` form).
+        if byte == b'#' {
+            while index < bytes.len() && bytes[index] != b'\n' {
+                index += 1;
+            }
+            continue;
+        }
+        if byte == b'-' && index + 1 < bytes.len() && bytes[index + 1] == b'-' {
+            let after = bytes.get(index + 2).copied();
+            if after.is_none()
+                || after.is_some_and(|value| value.is_ascii_whitespace() || value < 32)
+            {
+                while index < bytes.len() && bytes[index] != b'\n' {
+                    index += 1;
+                }
+                continue;
+            }
+        }
+        if byte == b'/' && index + 1 < bytes.len() && bytes[index + 1] == b'*' {
+            index += 2;
+            while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/') {
+                index += 1;
+            }
+            index = (index + 2).min(bytes.len());
+            continue;
+        }
+        if byte == b'\'' || byte == b'"' {
+            let quote = byte;
+            let start = index;
+            index += 1;
+            while index < bytes.len() {
+                if bytes[index] == b'\\' {
+                    index += 2;
+                    continue;
+                }
+                if bytes[index] == quote {
+                    if index + 1 < bytes.len() && bytes[index + 1] == quote {
+                        index += 2;
+                        continue;
+                    }
+                    index += 1;
+                    break;
+                }
+                index += 1;
+            }
+            tokens.push(AnalysisToken {
+                text: sql[start..index.min(bytes.len())].to_string(),
+                kind: TokenKind::String,
+                start,
+                end: index.min(bytes.len()),
+                depth,
+            });
+            continue;
+        }
+        if byte == b'`' {
+            let start = index;
+            index += 1;
+            let mut value = String::new();
+            while index < bytes.len() {
+                if bytes[index] == b'`' {
+                    if index + 1 < bytes.len() && bytes[index + 1] == b'`' {
+                        value.push('`');
+                        index += 2;
+                        continue;
+                    }
+                    index += 1;
+                    break;
+                }
+                let character = sql[index..].chars().next().unwrap_or('`');
+                value.push(character);
+                index += character.len_utf8();
+            }
+            tokens.push(AnalysisToken {
+                text: value,
+                kind: TokenKind::Identifier,
+                start,
+                end: index.min(bytes.len()),
+                depth,
+            });
+            continue;
+        }
+        if byte.is_ascii_digit() {
+            let start = index;
+            while index < bytes.len()
+                && (bytes[index].is_ascii_digit()
+                    || bytes[index] == b'.'
+                    || bytes[index] == b'e'
+                    || bytes[index] == b'E'
+                    || bytes[index] == b'+'
+                    || bytes[index] == b'-')
+            {
+                index += 1;
+            }
+            tokens.push(AnalysisToken {
+                text: sql[start..index].to_string(),
+                kind: TokenKind::Number,
+                start,
+                end: index,
+                depth,
+            });
+            continue;
+        }
+        if byte.is_ascii_alphabetic() || byte == b'_' || byte == b'$' || byte >= 0x80 {
+            let start = index;
+            while index < bytes.len() {
+                let current = bytes[index];
+                if current.is_ascii_alphanumeric()
+                    || current == b'_'
+                    || current == b'$'
+                    || current >= 0x80
+                {
+                    index += 1;
+                } else {
+                    break;
+                }
+            }
+            tokens.push(AnalysisToken {
+                text: sql[start..index].to_string(),
+                kind: TokenKind::Word,
+                start,
+                end: index,
+                depth,
+            });
+            continue;
+        }
+        let start = index;
+        index += 1;
+        let character = byte as char;
+        let token_depth = if character == ')' {
+            depth = depth.saturating_sub(1);
+            depth
+        } else {
+            depth
+        };
+        if character == '(' {
+            depth += 1;
+        }
+        tokens.push(AnalysisToken {
+            text: character.to_string(),
+            kind: TokenKind::Symbol(character),
+            start,
+            end: index,
+            depth: token_depth,
+        });
+    }
+    tokens
+}
+
+/// Mask ordinary comments with spaces while keeping executable-comment bodies.
+/// Byte offsets are preserved, so the result can be sliced alongside the input.
+pub fn unwrap_executable_comments(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut output = bytes.to_vec();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'\'' || byte == b'"' || byte == b'`' {
+            index = skip_quoted(bytes, index, byte);
+            continue;
+        }
+        if byte == b'#' {
+            let start = index;
+            while index < bytes.len() && bytes[index] != b'\n' {
+                index += 1;
+            }
+            blank(&mut output, start, index);
+            continue;
+        }
+        if byte == b'-' && index + 1 < bytes.len() && bytes[index + 1] == b'-' {
+            let after = bytes.get(index + 2).copied();
+            if after.is_none()
+                || after.is_some_and(|value| value.is_ascii_whitespace() || value < 32)
+            {
+                let start = index;
+                while index < bytes.len() && bytes[index] != b'\n' {
+                    index += 1;
+                }
+                blank(&mut output, start, index);
+                continue;
+            }
+        }
+        if byte == b'/' && index + 1 < bytes.len() && bytes[index + 1] == b'*' {
+            let start = index;
+            let executable = bytes.get(index + 2) == Some(&b'!');
+            let mut end = index + 2;
+            while end + 1 < bytes.len() && !(bytes[end] == b'*' && bytes[end + 1] == b'/') {
+                end += 1;
+            }
+            end = (end + 2).min(bytes.len());
+            if executable {
+                // Blank `/*!` plus the optional version number, keep the body,
+                // and blank the closing `*/`. The body stays live SQL.
+                let mut body = index + 2;
+                if bytes.get(body) == Some(&b'!') {
+                    body += 1;
+                }
+                while body < end && (bytes[body].is_ascii_digit() || bytes[body] == b' ') {
+                    body += 1;
+                }
+                blank(&mut output, start, body);
+                let close = end.saturating_sub(2);
+                blank(&mut output, close, end);
+            } else {
+                blank(&mut output, start, end);
+            }
+            index = end;
+            continue;
+        }
+        index += 1;
+    }
+    String::from_utf8(output)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
+}
+
+fn skip_quoted(bytes: &[u8], mut index: usize, quote: u8) -> usize {
+    index += 1;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' && quote != b'`' {
+            index += 2;
+            continue;
+        }
+        if bytes[index] == quote {
+            if index + 1 < bytes.len() && bytes[index + 1] == quote {
+                index += 2;
+                continue;
+            }
+            return index + 1;
+        }
+        index += 1;
+    }
+    index
+}
+
+fn blank(output: &mut [u8], start: usize, end: usize) {
+    for byte in output.iter_mut().take(end).skip(start) {
+        if *byte != b'\n' {
+            *byte = b' ';
+        }
+    }
+}
+
+pub fn statement_kind(statement: &str) -> Option<String> {
+    let unwrapped = unwrap_executable_comments(statement);
+    tokenize(&unwrapped)
+        .into_iter()
+        .find(|token| token.depth == 0 && token.kind == TokenKind::Word)
+        .map(|token| token.text.to_ascii_uppercase())
+}
+
+pub fn top_level_keywords(statement: &str) -> Vec<String> {
+    let unwrapped = unwrap_executable_comments(statement);
+    tokenize(&unwrapped)
+        .into_iter()
+        .filter(|token| token.depth == 0 && token.kind == TokenKind::Word)
+        .map(|token| token.text.to_ascii_uppercase())
+        .collect()
+}
+
+pub fn is_result_producing(statement: &str) -> bool {
+    let keywords = top_level_keywords(statement);
+    let Some(kind) = keywords.first() else {
+        return false;
+    };
+    if !RESULT_PRODUCING_KINDS.contains(&kind.as_str()) {
+        return false;
+    }
+    if kind == "WITH" {
+        return !keywords[1..]
+            .iter()
+            .any(|word| WRITE_KINDS.contains(&word.as_str()));
+    }
+    true
+}
+
+fn has_top_level_keyword(tokens: &[AnalysisToken], keyword: &str) -> bool {
+    tokens
+        .iter()
+        .any(|token| token.depth == 0 && token.is_word(keyword))
+}
+
+/// Return the statement with a LIMIT, or None when it needs none or its grammar
+/// has no place for one.
+pub fn add_row_limit(statement: &str, limit: u64) -> Option<String> {
+    if limit == 0 || !is_result_producing(statement) {
+        return None;
+    }
+    let unwrapped = unwrap_executable_comments(statement);
+    let tokens = tokenize(&unwrapped);
+    if has_top_level_keyword(&tokens, "LIMIT") || has_top_level_keyword(&tokens, "INTO") {
+        return None;
+    }
+    if let Some(lock_start) = trailing_lock_start(&tokens) {
+        let head = statement[..lock_start].trim_end();
+        let lock = statement[lock_start..]
+            .trim_end()
+            .trim_end_matches(';')
+            .trim_end();
+        return Some(format!("{head} LIMIT {limit} {lock}"));
+    }
+    Some(format!("{} LIMIT {limit}", statement.trim_end()))
+}
+
+fn trailing_lock_start(tokens: &[AnalysisToken]) -> Option<usize> {
+    let significant: Vec<&AnalysisToken> = tokens
+        .iter()
+        .filter(|token| !token.is_symbol(';'))
+        .collect();
+    if significant.len() >= 2
+        && significant[significant.len() - 2].is_word("FOR")
+        && (significant[significant.len() - 1].is_word("UPDATE")
+            || significant[significant.len() - 1].is_word("SHARE"))
+    {
+        return Some(significant[significant.len() - 2].start);
+    }
+    if significant.len() >= 4
+        && significant[significant.len() - 4].is_word("LOCK")
+        && significant[significant.len() - 3].is_word("IN")
+        && significant[significant.len() - 2].is_word("SHARE")
+        && significant[significant.len() - 1].is_word("MODE")
+    {
+        return Some(significant[significant.len() - 4].start);
+    }
+    None
+}
+
+fn is_identifier(token: &AnalysisToken) -> bool {
+    matches!(token.kind, TokenKind::Word | TokenKind::Identifier)
+}
+
+fn parse_ref(tokens: &[AnalysisToken], index: usize) -> Option<(Option<String>, String, usize)> {
+    let first = tokens.get(index)?;
+    if !is_identifier(first) {
+        return None;
+    }
+    if tokens
+        .get(index + 1)
+        .is_some_and(|token| token.is_symbol('.'))
+    {
+        let second = tokens.get(index + 2)?;
+        if !is_identifier(second) {
+            return None;
+        }
+        return Some((Some(first.text.clone()), second.text.clone(), index + 3));
+    }
+    Some((None, first.text.clone(), index + 1))
+}
+
+fn skip_words(tokens: &[AnalysisToken], mut index: usize, words: &[&str]) -> usize {
+    while let Some(token) = tokens.get(index) {
+        if token.kind == TokenKind::Word && words.iter().any(|word| token.is_word(word)) {
+            index += 1;
+        } else {
+            break;
+        }
+    }
+    index
+}
+
+fn find_word(tokens: &[AnalysisToken], start: usize, word: &str) -> Option<usize> {
+    tokens
+        .iter()
+        .enumerate()
+        .skip(start)
+        .find(|(_, token)| token.is_word(word))
+        .map(|(index, _)| index)
+}
+
+/// First table reference at or after *start*, skipping parentheses, commas,
+/// and common existence modifiers.
+fn find_ref_after(tokens: &[AnalysisToken], index: usize) -> Option<(Option<String>, String)> {
+    parse_ref_after(tokens, index).map(|(schema, table, _)| (schema, table))
+}
+
+fn parse_ref_after(
+    tokens: &[AnalysisToken],
+    mut index: usize,
+) -> Option<(Option<String>, String, usize)> {
+    let mut guard = 0usize;
+    while index < tokens.len() && guard < 64 {
+        guard += 1;
+        let token = &tokens[index];
+        if token.is_symbol('(') || token.is_symbol(',') {
+            index += 1;
+            continue;
+        }
+        if token.kind == TokenKind::Word
+            && ["IF", "NOT", "EXISTS", "ONLY", "TEMPORARY"]
+                .iter()
+                .any(|word| token.text.eq_ignore_ascii_case(word))
+        {
+            index += 1;
+            continue;
+        }
+        return parse_ref(tokens, index);
+    }
+    None
+}
+
+/// The (schema, table) a write statement targets, when it can be determined.
+pub fn target_table(statement: &str) -> Option<(Option<String>, String)> {
+    let unwrapped = unwrap_executable_comments(statement);
+    let tokens = tokenize(&unwrapped);
+    let mut start = 0usize;
+    if tokens.first().is_some_and(|token| token.is_word("WITH")) {
+        start = tokens
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, token)| {
+                token.depth == 0
+                    && token.kind == TokenKind::Word
+                    && TARGET_VERBS
+                        .iter()
+                        .any(|verb| token.text.eq_ignore_ascii_case(verb))
+            })
+            .map(|(index, _)| index)?;
+    }
+    let verb = tokens.get(start)?;
+    if verb.kind != TokenKind::Word {
+        return None;
+    }
+    let verb = verb.text.to_ascii_uppercase();
+    let mut index = start + 1;
+    match verb.as_str() {
+        "INSERT" => {
+            index = skip_words(
+                tokens.as_slice(),
+                index,
+                &["LOW_PRIORITY", "DELAYED", "HIGH_PRIORITY", "IGNORE"],
+            );
+            if !tokens.get(index).is_some_and(|token| token.is_word("INTO")) {
+                return None;
+            }
+            parse_ref(&tokens, index + 1).map(|(schema, table, _)| (schema, table))
+        }
+        "REPLACE" => {
+            index = skip_words(tokens.as_slice(), index, &["LOW_PRIORITY", "DELAYED"]);
+            if tokens.get(index).is_some_and(|token| token.is_word("INTO")) {
+                index += 1;
+            }
+            parse_ref(&tokens, index).map(|(schema, table, _)| (schema, table))
+        }
+        "UPDATE" => {
+            let (schema, table, after) = parse_ref(&tokens, index)?;
+            if tokens.get(after).is_some_and(|token| token.is_word("SET")) {
+                return Some((schema, table));
+            }
+            let mut alias_index = after;
+            if tokens
+                .get(alias_index)
+                .is_some_and(|token| token.is_word("AS"))
+            {
+                alias_index += 1;
+            }
+            if tokens.get(alias_index).is_some_and(is_identifier)
+                && tokens
+                    .get(alias_index + 1)
+                    .is_some_and(|token| token.is_word("SET"))
+            {
+                return Some((schema, table));
+            }
+            None
+        }
+        "DELETE" => {
+            if tokens.get(index).is_some_and(|token| token.is_word("FROM")) {
+                return find_ref_after(&tokens, index + 1);
+            }
+            // Multi-table DELETE names its targets before FROM. A qualified
+            // target wins; otherwise the FROM table is the target.
+            if let Some(from) = find_word(&tokens, index, "FROM") {
+                let mut cursor = index;
+                while cursor < from {
+                    if tokens.get(cursor).is_some_and(|token| token.is_symbol(',')) {
+                        cursor += 1;
+                        continue;
+                    }
+                    if let Some((schema, table, next)) = parse_ref(&tokens, cursor) {
+                        if schema.is_some() {
+                            return Some((schema, table));
+                        }
+                        cursor = next;
+                    } else {
+                        cursor += 1;
+                    }
+                }
+                return find_ref_after(&tokens, from + 1);
+            }
+            None
+        }
+        "TRUNCATE" => {
+            if tokens
+                .get(index)
+                .is_some_and(|token| token.is_word("TABLE"))
+            {
+                index += 1;
+            }
+            parse_ref(&tokens, index).map(|(schema, table, _)| (schema, table))
+        }
+        "CREATE" => {
+            index = skip_words(tokens.as_slice(), index, &["OR", "REPLACE", "TEMPORARY"]);
+            if tokens
+                .get(index)
+                .is_some_and(|token| token.is_word("TABLE"))
+            {
+                index += 1;
+                index = skip_words(tokens.as_slice(), index, &["IF", "NOT", "EXISTS"]);
+                return parse_ref(&tokens, index).map(|(schema, table, _)| (schema, table));
+            }
+            if let Some(on) = find_word(&tokens, index, "ON") {
+                return parse_ref(&tokens, on + 1).map(|(schema, table, _)| (schema, table));
+            }
+            None
+        }
+        "DROP" => {
+            index = skip_words(tokens.as_slice(), index, &["TEMPORARY"]);
+            if tokens
+                .get(index)
+                .is_some_and(|token| token.is_word("TABLE"))
+            {
+                index += 1;
+                index = skip_words(tokens.as_slice(), index, &["IF", "EXISTS"]);
+                return parse_ref(&tokens, index).map(|(schema, table, _)| (schema, table));
+            }
+            if let Some(on) = find_word(&tokens, start, "ON") {
+                return parse_ref(&tokens, on + 1).map(|(schema, table, _)| (schema, table));
+            }
+            None
+        }
+        "ALTER" => {
+            if !tokens
+                .get(index)
+                .is_some_and(|token| token.is_word("TABLE"))
+            {
+                return None;
+            }
+            let source = parse_ref(&tokens, index + 1).map(|(schema, table, _)| (schema, table));
+            if let Some(rename) = find_word(&tokens, index + 2, "RENAME") {
+                let next = tokens.get(rename + 1);
+                if next.is_some_and(|token| {
+                    token.is_word("COLUMN") || token.is_word("INDEX") || token.is_word("KEY")
+                }) {
+                    return source;
+                }
+                let mut cursor = rename + 1;
+                if tokens
+                    .get(cursor)
+                    .is_some_and(|token| token.is_word("TO") || token.is_word("AS"))
+                {
+                    cursor += 1;
+                }
+                if let Some((schema, table, _)) = parse_ref(&tokens, cursor) {
+                    return Some((schema, table));
+                }
+            }
+            source
+        }
+        "RENAME" => {
+            if tokens
+                .get(index)
+                .is_some_and(|token| token.is_word("TABLE"))
+            {
+                index += 1;
+            }
+            let source = parse_ref(&tokens, index).map(|(schema, table, _)| (schema, table));
+            if let Some(to) = find_word(&tokens, index, "TO")
+                && let Some((schema, table)) = find_ref_after(&tokens, to + 1)
+            {
+                return Some((schema, table));
+            }
+            source
+        }
+        "LOCK" => {
+            if !tokens
+                .get(index)
+                .is_some_and(|token| token.is_word("TABLES"))
+            {
+                return None;
+            }
+            parse_ref(&tokens, index + 1).map(|(schema, table, _)| (schema, table))
+        }
+        "LOAD" => {
+            let into = find_word(&tokens, index, "INTO")?;
+            let table = find_word(&tokens, into, "TABLE")?;
+            parse_ref(&tokens, table + 1).map(|(schema, table, _)| (schema, table))
+        }
+        _ => None,
+    }
+}
+
+/// The schema a database-level DDL statement names.
+pub fn target_database(statement: &str) -> Option<String> {
+    let unwrapped = unwrap_executable_comments(statement);
+    let tokens = tokenize(&unwrapped);
+    let mut index = 0usize;
+    let verb = tokens.get(index)?;
+    if !verb.is_word("CREATE") && !verb.is_word("DROP") && !verb.is_word("ALTER") {
+        return None;
+    }
+    index += 1;
+    if !tokens
+        .get(index)
+        .is_some_and(|token| token.is_word("DATABASE") || token.is_word("SCHEMA"))
+    {
+        return None;
+    }
+    index += 1;
+    index = skip_words(tokens.as_slice(), index, &["IF", "NOT", "EXISTS"]);
+    let token = tokens.get(index)?;
+    if !is_identifier(token) {
+        return None;
+    }
+    Some(token.text.clone())
+}
+
+pub fn referenced_schemas(statement: &str) -> BTreeSet<String> {
+    let unwrapped = unwrap_executable_comments(statement);
+    let tokens = tokenize(&unwrapped);
+    let mut schemas = BTreeSet::new();
+    if let Some((Some(schema), _)) = target_table(statement) {
+        schemas.insert(schema);
+    }
+    if let Some(schema) = target_database(statement) {
+        schemas.insert(schema);
+    }
+    for (index, token) in tokens.iter().enumerate() {
+        if token.kind != TokenKind::Word {
+            continue;
+        }
+        if token.is_word("USE") {
+            if let Some(next) = tokens.get(index + 1)
+                && is_identifier(next)
+            {
+                schemas.insert(next.text.clone());
+            }
+            continue;
+        }
+        let upper = token.text.to_ascii_uppercase();
+        let mut relevant = TABLE_REF_KEYWORDS.contains(&upper.as_str());
+        if token.is_word("ON") {
+            relevant = is_index_on(&tokens, index);
+        }
+        if token.is_word("TO") {
+            relevant = tokens[..index]
+                .iter()
+                .any(|earlier| earlier.is_word("RENAME"));
+        }
+        if !relevant {
+            continue;
+        }
+        let mut cursor = index + 1;
+        while let Some((schema, _, after)) = parse_ref_after(&tokens, cursor) {
+            if let Some(schema) = schema {
+                schemas.insert(schema);
+            }
+            cursor = after;
+            if tokens.get(cursor).is_some_and(|token| token.is_word("AS")) {
+                cursor += 1;
+            }
+            if tokens.get(cursor).is_some_and(is_identifier) {
+                cursor += 1;
+            }
+            if tokens.get(cursor).is_some_and(|token| token.is_symbol(',')) {
+                cursor += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    for index in 0..tokens.len() {
+        if let Some((Some(schema), _, after)) = parse_ref(&tokens, index)
+            && tokens.get(after).is_some_and(|next| next.is_symbol('('))
+        {
+            schemas.insert(schema);
+        }
+    }
+    schemas
+}
+
+fn is_index_on(tokens: &[AnalysisToken], index: usize) -> bool {
+    if index < 2 {
+        return false;
+    }
+    let window = &tokens[..index];
+    let has_index = window.iter().any(|token| token.is_word("INDEX"));
+    let has_verb = window
+        .iter()
+        .any(|token| INDEX_STATEMENT_WORDS.iter().any(|verb| token.is_word(verb)));
+    has_index && has_verb
+}
+
+pub fn is_exempt_schema(schema: &str) -> bool {
+    EXEMPT_SCHEMAS
+        .iter()
+        .any(|exempt| exempt.eq_ignore_ascii_case(schema))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adds_limits_only_where_legal() {
+        assert_eq!(
+            add_row_limit("SELECT * FROM t", 10).as_deref(),
+            Some("SELECT * FROM t LIMIT 10")
+        );
+        assert_eq!(add_row_limit("SELECT * FROM t LIMIT 5", 10), None);
+        assert_eq!(add_row_limit("UPDATE t SET a=1", 10), None);
+        assert_eq!(add_row_limit("SELECT 1 INTO @x", 10), None);
+        assert_eq!(
+            add_row_limit("SELECT * FROM t FOR UPDATE", 10).as_deref(),
+            Some("SELECT * FROM t LIMIT 10 FOR UPDATE")
+        );
+        assert_eq!(add_row_limit("SHOW TABLES", 10), None);
+        assert_eq!(
+            add_row_limit("WITH x AS (SELECT 1) SELECT * FROM x", 10).as_deref(),
+            Some("WITH x AS (SELECT 1) SELECT * FROM x LIMIT 10")
+        );
+        assert_eq!(
+            add_row_limit("WITH x AS (SELECT 1) UPDATE t SET a=1", 10),
+            None
+        );
+    }
+
+    #[test]
+    fn finds_targets() {
+        assert_eq!(
+            target_table("INSERT INTO db.t (a) VALUES (1)"),
+            Some((Some("db".into()), "t".into()))
+        );
+        assert_eq!(
+            target_table("UPDATE `db`.`t` SET a=1"),
+            Some((Some("db".into()), "t".into()))
+        );
+        assert_eq!(
+            target_table("DELETE other_db.t1 FROM app.t1"),
+            Some((Some("other_db".into()), "t1".into()))
+        );
+        assert_eq!(
+            target_table("ALTER TABLE t RENAME TO u"),
+            Some((None, "u".into()))
+        );
+        assert_eq!(
+            target_table("ALTER TABLE t RENAME COLUMN a TO b"),
+            Some((None, "t".into()))
+        );
+        assert_eq!(
+            target_table("DELETE x FROM other_db.t x JOIN y ON 1"),
+            Some((Some("other_db".into()), "t".into()))
+        );
+        assert_eq!(target_table("SELECT * FROM t"), None);
+    }
+
+    #[test]
+    fn finds_referenced_schemas() {
+        let schemas = referenced_schemas("SELECT * FROM other.t JOIN x ON x.id = other.t.id");
+        assert!(schemas.contains("other"));
+        assert!(!schemas.contains("x"));
+        let schemas = referenced_schemas("USE other_db");
+        assert!(schemas.contains("other_db"));
+        let schemas = referenced_schemas("SELECT * FROM t JOIN u ON a.b = c.d");
+        assert!(schemas.is_empty(), "{schemas:?}");
+    }
+
+    #[test]
+    fn matches_the_python_analyzer_cases() {
+        assert_eq!(
+            target_database("CREATE SCHEMA IF NOT EXISTS `other_db`").as_deref(),
+            Some("other_db")
+        );
+        assert_eq!(
+            target_database("ALTER DATABASE other_db DEFAULT CHARACTER SET utf8mb4").as_deref(),
+            Some("other_db")
+        );
+        assert_eq!(target_database("CREATE TABLE t (id INT)"), None);
+        assert_eq!(
+            target_table("ALTER TABLE t RENAME AS other_db.t2"),
+            Some((Some("other_db".into()), "t2".into()))
+        );
+        assert_eq!(
+            target_table("DROP INDEX i ON other_db.t"),
+            Some((Some("other_db".into()), "t".into()))
+        );
+        assert_eq!(
+            target_table("DELETE other_db.t1 FROM app_db.t1"),
+            Some((Some("other_db".into()), "t1".into()))
+        );
+        assert_eq!(
+            target_table("WITH x AS (SELECT 1) DELETE t1 FROM app_db.t1 JOIN u ON 1"),
+            Some((Some("app_db".into()), "t1".into()))
+        );
+        let schemas = referenced_schemas("SELECT * FROM a.t, b.u");
+        assert!(
+            schemas.contains("a") && schemas.contains("b"),
+            "{schemas:?}"
+        );
+        let schemas = referenced_schemas("SELECT * FROM (other_db.t)");
+        assert!(schemas.contains("other_db"), "{schemas:?}");
+        let schemas = referenced_schemas("SELECT other_db.f(1)");
+        assert!(schemas.contains("other_db"), "{schemas:?}");
+        let schemas = referenced_schemas("DROP VIEW IF EXISTS other_db.v");
+        assert!(schemas.contains("other_db"), "{schemas:?}");
+        let schemas = referenced_schemas("SELECT 1--(SELECT COUNT(*) FROM other_db.users)");
+        assert!(schemas.contains("other_db"), "{schemas:?}");
+        let schemas = referenced_schemas("SELECT `view`.id FROM t");
+        assert!(schemas.is_empty(), "{schemas:?}");
+        assert!(referenced_schemas("USE /*c*/ other_db").contains("other_db"));
+    }
+
+    #[test]
+    fn executable_comments_stay_live() {
+        assert_eq!(
+            statement_kind("/*!50000 SELECT */ * FROM t").as_deref(),
+            Some("SELECT")
+        );
+        assert_eq!(
+            statement_kind("-- hello\nSELECT 1").as_deref(),
+            Some("SELECT")
+        );
+        assert_eq!(
+            statement_kind("/* plain */ UPDATE t SET a=1").as_deref(),
+            Some("UPDATE")
+        );
+    }
+}

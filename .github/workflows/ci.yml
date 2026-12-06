@@ -5,28 +5,39 @@ on:
   pull_request:
 
 jobs:
-  python:
-    name: Lint, lock check and backend tests
+  rust:
+    name: Rust checks and integration tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install local MariaDB for Docker-free backend tests
+      - name: Install MariaDB for integration tests
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y mariadb-server
-      - uses: astral-sh/setup-uv@v5
-      - name: Install the project with its dev extra
-        run: uv sync --extra dev
-      - name: Check uv.lock is in sync
-        run: uv lock --check
-      - name: Lint the backend
-        run: uv run ruff check lagun/
-      - name: Run the backend test suite
-        run: uv run pytest tests/ -q
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Unit tests
+        run: cargo test
+
+      - name: Integration tests
+        run: |
+          ./scripts/dev-mysql.sh start
+          cargo test --test integration -- --ignored --test-threads=1
 
   frontend:
-    name: Frontend tests
+    name: Frontend tests and build
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -38,7 +49,9 @@ jobs:
           node-version: "22"
           cache: npm
           cache-dependency-path: frontend/package-lock.json
-      - name: Install exactly the locked frontend dependencies
-        run: npm ci
-      - name: Run the frontend test suite
-        run: npm run test
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+      - name: Committed bundle is current
+        run: git diff --exit-code -- ../static

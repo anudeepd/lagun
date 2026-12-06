@@ -5,8 +5,8 @@ The package set is the production dependency closure of the frontend bundle,
 read from ``frontend/package-lock.json``; versions, SPDX identifiers and
 licence texts come from the installed packages in ``frontend/node_modules``.
 The result is written to ``frontend/public/THIRD_PARTY_LICENSES.txt`` (which
-Vite copies into ``lagun/static/``) and mirrored to
-``lagun/static/THIRD_PARTY_LICENSES.txt``.
+Vite copies into ``static/``) and mirrored to
+``static/THIRD_PARTY_LICENSES.txt``.
 
 Standard library only, no install step of its own. Run it with
 ``make licenses``; ``--check`` reports a stale file instead of writing it.
@@ -26,10 +26,10 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 FRONTEND = REPO_ROOT / "frontend"
 LOCKFILE = FRONTEND / "package-lock.json"
 NODE_MODULES = FRONTEND / "node_modules"
-BUNDLE_DIR = REPO_ROOT / "lagun" / "static" / "assets"
+BUNDLE_DIR = REPO_ROOT / "static" / "assets"
 OUTPUTS = (
     FRONTEND / "public" / "THIRD_PARTY_LICENSES.txt",
-    REPO_ROOT / "lagun" / "static" / "THIRD_PARTY_LICENSES.txt",
+    REPO_ROOT / "static" / "THIRD_PARTY_LICENSES.txt",
 )
 
 LICENCE_FILE_RE = re.compile(r"^(licen[cs]e|copying|notice)", re.IGNORECASE)
@@ -37,7 +37,7 @@ BUNDLE_SUFFIXES = (".js", ".mjs", ".css")
 
 # Spot checks that the committed bundle was built from the versions the
 # lockfile resolved: marker text -> the package it proves is inside
-# lagun/static/assets/. "{version}" is replaced with the locked version. A
+# static/assets/. "{version}" is replaced with the locked version. A
 # marker that is missing means the bundle and the lockfile disagree (rebuild
 # the frontend); a marker whose package is absent from the closure means the
 # bundle contains something the lockfile does not declare.
@@ -95,7 +95,7 @@ Third-party software bundled with Lagun
 =======================================
 
 Lagun itself is MIT licensed (see LICENSE). The published wheel ships a
-pre-built JavaScript bundle in lagun/static/assets/, and the notices below
+pre-built JavaScript bundle in static/assets/, and the notices below
 cover every third-party package that bundle is built from.
 
 How this file is generated
@@ -117,13 +117,13 @@ runtime code at all. Listing an installed package that was not emitted is
 harmless; omitting an emitted one would not be.
 
 This run: @@TOTAL@@ packages. @@CHECKED@@ of them were positively identified
-inside lagun/static/assets/ by name, licence banner or version string, so the
+inside static/assets/ by name, licence banner or version string, so the
 committed bundle and this list were checked against each other instead of being
 assumed to agree:
 
 @@MARKERS@@
 
-Vite copies frontend/public/ into lagun/static/ verbatim, so this file is
+Vite copies frontend/public/ into static/ verbatim, so this file is
 written to both paths and the two copies must stay byte-identical.
 
 Licence texts are reproduced verbatim from the installed packages. A package

@@ -7,7 +7,7 @@ import { randomId } from '../../utils/randomId'
 const CLIENT_ID_KEY = 'lagun-presence-client-id'
 const MAX_GLOBAL_SEARCH_LENGTH = 1000
 const MAX_WHERE_FILTER_LENGTH = 32_000
-// Mirrors lagun/api/presence.py. A single over-long field — or more than 100
+// Mirrors src/api/presence.rs. A single over-long field — or more than 100
 // open tabs — makes the whole POST a 422, which silently removed the user from
 // the admin live view while the heartbeat kept retrying.
 const MAX_LABEL_LENGTH = 200
