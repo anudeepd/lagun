@@ -24,6 +24,15 @@ struct TestServer {
 
 impl TestServer {
     async fn start(ldap_config: Option<&Path>, admin_users: &[&str]) -> Self {
+        Self::start_with(ldap_config, admin_users, None, &[]).await
+    }
+
+    async fn start_with(
+        ldap_config: Option<&Path>,
+        admin_users: &[&str],
+        connections_config: Option<&Path>,
+        extra_env: &[(&str, &str)],
+    ) -> Self {
         let root = tempfile::tempdir().expect("temp dir").keep();
         let home = root.join("home");
         std::fs::create_dir_all(&home).expect("home");
@@ -46,8 +55,14 @@ impl TestServer {
         if let Some(config) = ldap_config {
             command.arg("--ldap-config").arg(config);
         }
+        if let Some(config) = connections_config {
+            command.arg("--connections-config").arg(config);
+        }
         for user in admin_users {
             command.arg("--admin-user").arg(user);
+        }
+        for (key, value) in extra_env {
+            command.env(key, value);
         }
         let child = command.spawn().expect("start lagun");
         let base = format!("http://127.0.0.1:{port}");
@@ -704,4 +719,886 @@ async fn ldap_mode_trusts_only_the_proxy_and_edits_the_allowlist() {
         .await
         .expect("export");
     assert_eq!(export.status(), 403);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires MariaDB on 127.0.0.1:3307"]
+async fn schema_and_table_management_change_the_database() {
+    require_mysql();
+    let server = TestServer::start(None, &[]).await;
+    let database = database_name("lagun_ddl");
+    let session = server.create_session("dev").await;
+    server
+        .execute(&session, &format!("CREATE DATABASE `{database}`"))
+        .await;
+
+    let created = server
+        .client()
+        .post(format!(
+            "{}/api/v1/sessions/{session}/databases/{database}/tables",
+            server.base
+        ))
+        .json(&json!({
+            "name": "widgets",
+            "columns": [
+                {"name": "id", "type": "INT", "nullable": false, "primary_key": true, "auto_increment": true},
+                {"name": "name", "type": "VARCHAR(40)", "nullable": false}
+            ]
+        }))
+        .send()
+        .await
+        .expect("create table")
+        .json::<Value>()
+        .await
+        .expect("create table json");
+    assert_eq!(created["ok"], true);
+    assert!(created["sql"].as_str().unwrap().contains("CREATE TABLE"));
+
+    let tables: Value = server
+        .client()
+        .get(format!(
+            "{}/api/v1/sessions/{session}/databases/{database}/tables",
+            server.base
+        ))
+        .send()
+        .await
+        .expect("tables")
+        .json()
+        .await
+        .expect("tables json");
+    assert_eq!(tables[0]["name"], "widgets");
+    assert_eq!(tables[0]["engine"], "InnoDB");
+
+    let batch: Value = server
+        .client()
+        .get(format!(
+            "{}/api/v1/sessions/{session}/tables?databases={database}",
+            server.base
+        ))
+        .send()
+        .await
+        .expect("batch tables")
+        .json()
+        .await
+        .expect("batch tables json");
+    assert_eq!(batch[database.as_str()][0]["name"], "widgets");
+    let functions: Value = server
+        .client()
+        .get(format!(
+            "{}/api/v1/sessions/{session}/databases/{database}/functions",
+            server.base
+        ))
+        .send()
+        .await
+        .expect("functions")
+        .json()
+        .await
+        .expect("functions json");
+    assert!(functions.as_array().unwrap().is_empty());
+
+    let columns: Value = server
+        .client()
+        .get(format!(
+            "{}/api/v1/sessions/{session}/databases/{database}/tables/widgets/columns",
+            server.base
+        ))
+        .send()
+        .await
+        .expect("columns")
+        .json()
+        .await
+        .expect("columns json");
+    assert_eq!(columns.as_array().unwrap().len(), 2);
+    assert_eq!(columns[0]["is_primary_key"], true);
+    assert_eq!(columns[0]["is_auto_increment"], true);
+    assert_eq!(columns[1]["is_nullable"], false);
+
+    let row_key: Value = server
+        .client()
+        .get(format!(
+            "{}/api/v1/sessions/{session}/databases/{database}/tables/widgets/row-key",
+            server.base
+        ))
+        .send()
+        .await
+        .expect("row key")
+        .json()
+        .await
+        .expect("row key json");
+    assert_eq!(row_key["columns"], json!(["id"]));
+    assert_eq!(row_key["kind"], "primary");
+
+    let index = server
+        .client()
+        .post(format!(
+            "{}/api/v1/sessions/{session}/databases/{database}/tables/widgets/indexes",
+            server.base
+        ))
+        .json(&json!({"name": "widgets_name", "columns": ["name"], "unique": true}))
+        .send()
+        .await
+        .expect("create index");
+    assert_eq!(index.status(), 201);
+    let indexes: Value = server
+        .client()
+        .get(format!(
+            "{}/api/v1/sessions/{session}/databases/{database}/tables/widgets/indexes",
+            server.base
+        ))
+        .send()
+        .await
+        .expect("indexes")
+        .json()
+        .await
+        .expect("indexes json");
+    assert!(
+        indexes
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|index| index["name"] == "widgets_name" && index["is_unique"] == true)
+    );
+
+    let modified = server
+        .client()
+        .put(format!(
+            "{}/api/v1/sessions/{session}/databases/{database}/tables/widgets/columns/name",
+            server.base
+        ))
+        .json(&json!({"type": "VARCHAR(60)", "nullable": false}))
+        .send()
+        .await
+        .expect("modify column");
+    assert_eq!(modified.status(), 200);
+    let columns: Value = server
+        .client()
+        .get(format!(
+            "{}/api/v1/sessions/{session}/databases/{database}/tables/widgets/columns",
+            server.base
+        ))
+        .send()
+        .await
+        .expect("columns after modify")
+        .json()
+        .await
+        .expect("columns after modify json");
+    assert!(
+        columns[1]["column_type"]
+            .as_str()
+            .unwrap()
+            .contains("varchar(60)")
+    );
+
+    server
+        .execute(
+            &session,
+            &format!("INSERT INTO `{database}`.widgets (name) VALUES ('one'), ('two')"),
+        )
+        .await;
+    let analyzed: Value = server
+        .client()
+        .post(format!(
+            "{}/api/v1/sessions/{session}/databases/{database}/tables/widgets/analyze?force=true",
+            server.base
+        ))
+        .send()
+        .await
+        .expect("analyze")
+        .json()
+        .await
+        .expect("analyze json");
+    assert_eq!(analyzed["ok"], true);
+    assert_eq!(analyzed["analyzed"], true);
+
+    let truncated = server
+        .client()
+        .post(format!(
+            "{}/api/v1/sessions/{session}/databases/{database}/tables/widgets/truncate",
+            server.base
+        ))
+        .send()
+        .await
+        .expect("truncate");
+    assert_eq!(truncated.status(), 200);
+    let count = server
+        .query(
+            &session,
+            &format!("SELECT COUNT(*) FROM `{database}`.widgets"),
+        )
+        .await;
+    assert_eq!(count["rows"], json!([[0]]));
+
+    let create_sql: Value = server
+        .client()
+        .get(format!(
+            "{}/api/v1/sessions/{session}/databases/{database}/tables/widgets/create_sql",
+            server.base
+        ))
+        .send()
+        .await
+        .expect("create sql")
+        .json()
+        .await
+        .expect("create sql json");
+    assert!(
+        create_sql["create_sql"]
+            .as_str()
+            .unwrap()
+            .contains("widgets")
+    );
+
+    let dropped = server
+        .client()
+        .delete(format!(
+            "{}/api/v1/sessions/{session}/databases/{database}/tables/widgets",
+            server.base
+        ))
+        .send()
+        .await
+        .expect("drop table");
+    assert_eq!(dropped.status(), 200);
+    let tables: Value = server
+        .client()
+        .get(format!(
+            "{}/api/v1/sessions/{session}/databases/{database}/tables",
+            server.base
+        ))
+        .send()
+        .await
+        .expect("tables after drop")
+        .json()
+        .await
+        .expect("tables after drop json");
+    assert!(tables.as_array().unwrap().is_empty());
+
+    server
+        .execute(&session, &format!("DROP DATABASE `{database}`"))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires MariaDB on 127.0.0.1:3307"]
+async fn bulk_and_sequential_scripts_commit_and_roll_back() {
+    require_mysql();
+    let server = TestServer::start(None, &[]).await;
+    let database = database_name("lagun_scripts");
+    let session = server.create_session("dev").await;
+    server
+        .execute(&session, &format!("CREATE DATABASE `{database}`"))
+        .await;
+    server
+        .execute(
+            &session,
+            &format!("CREATE TABLE `{database}`.items (id INT PRIMARY KEY, name VARCHAR(30))"),
+        )
+        .await;
+
+    let script = format!(
+        "INSERT INTO `{database}`.items VALUES (1, 'first'); UPDATE `{database}`.items SET name = 'updated' WHERE id = 1"
+    );
+    let validate = server
+        .client()
+        .post(format!(
+            "{}/api/v1/sessions/{session}/query/script/validate",
+            server.base
+        ))
+        .json(&json!({"execution_id": "validate-functional", "sql": script}))
+        .send()
+        .await
+        .expect("validate script")
+        .json::<Value>()
+        .await
+        .expect("validate json");
+    assert_eq!(validate["ok"], true);
+    assert_eq!(validate["statement_count"], 2);
+    assert_eq!(validate["operation_counts"]["INSERT"], 1);
+    assert_eq!(validate["operation_counts"]["UPDATE"], 1);
+
+    let committed = server
+        .client()
+        .post(format!(
+            "{}/api/v1/sessions/{session}/query/script",
+            server.base
+        ))
+        .json(&json!({"execution_id": "commit-functional", "sql": script}))
+        .send()
+        .await
+        .expect("commit script")
+        .json::<Value>()
+        .await
+        .expect("commit json");
+    assert_eq!(committed["ok"], true);
+    assert_eq!(committed["statements_executed"], 2);
+    let result = server
+        .query(
+            &session,
+            &format!("SELECT name FROM `{database}`.items WHERE id = 1"),
+        )
+        .await;
+    assert_eq!(result["rows"], json!([["updated"]]));
+
+    let failing = format!(
+        "INSERT INTO `{database}`.items VALUES (2, 'temporary'); INSERT INTO `{database}`.items VALUES (2, 'duplicate')"
+    );
+    let rolled_back = server
+        .client()
+        .post(format!(
+            "{}/api/v1/sessions/{session}/query/script",
+            server.base
+        ))
+        .json(&json!({"execution_id": "rollback-functional", "sql": failing}))
+        .send()
+        .await
+        .expect("rollback script")
+        .json::<Value>()
+        .await
+        .expect("rollback json");
+    assert_eq!(rolled_back["ok"], false);
+    assert_eq!(rolled_back["rolled_back"], true);
+    assert_eq!(rolled_back["statements_executed"], 1);
+    let count = server
+        .query(
+            &session,
+            &format!("SELECT COUNT(*) FROM `{database}`.items"),
+        )
+        .await;
+    assert_eq!(count["rows"], json!([[1]]));
+
+    let missing_where = server
+        .client()
+        .post(format!(
+            "{}/api/v1/sessions/{session}/query/script/validate",
+            server.base
+        ))
+        .json(&json!({
+            "execution_id": "validate-where",
+            "sql": format!("DELETE FROM `{database}`.items")
+        }))
+        .send()
+        .await
+        .expect("validate missing where")
+        .json::<Value>()
+        .await
+        .expect("validate missing where json");
+    assert_eq!(missing_where["ok"], false);
+    assert_eq!(missing_where["error"]["code"], "MISSING_WHERE");
+
+    let sequential = server
+        .client()
+        .post(format!(
+            "{}/api/v1/sessions/{session}/query/script/sequential",
+            server.base
+        ))
+        .json(&json!({"execution_id": "sequential-functional", "sql": "SELECT 1 AS a; SELECT 2 AS b"}))
+        .send()
+        .await
+        .expect("sequential")
+        .json::<Value>()
+        .await
+        .expect("sequential json");
+    assert_eq!(sequential["ok"], true);
+    assert_eq!(sequential["statement_count"], 2);
+    assert_eq!(sequential["result_sets"].as_array().unwrap().len(), 2);
+    assert_eq!(sequential["result_sets"][0]["result"]["rows"], json!([[1]]));
+    assert_eq!(sequential["result_sets"][1]["result"]["rows"], json!([[2]]));
+
+    server
+        .execute(&session, &format!("DROP DATABASE `{database}`"))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires MariaDB on 127.0.0.1:3307"]
+async fn import_csv_and_dump_change_rows_and_export_reflects_them() {
+    require_mysql();
+    let server = TestServer::start(None, &[]).await;
+    let database = database_name("lagun_import");
+    let session = server.create_session("dev").await;
+    server
+        .execute(&session, &format!("CREATE DATABASE `{database}`"))
+        .await;
+    server
+        .execute(
+            &session,
+            &format!(
+                "CREATE TABLE `{database}`.csv_target (id INT PRIMARY KEY, name VARCHAR(40), price DECIMAL(8,2))"
+            ),
+        )
+        .await;
+
+    let csv = b"id,name,price\n1,\"Widget, Deluxe\",9.50\n2,Plain,2.25\n".to_vec();
+    let preview = server
+        .client()
+        .post(format!(
+            "{}/api/v1/sessions/{session}/import/preview",
+            server.base
+        ))
+        .multipart(
+            reqwest::multipart::Form::new()
+                .part(
+                    "file",
+                    reqwest::multipart::Part::bytes(csv.clone()).file_name("rows.csv"),
+                )
+                .text(
+                    "config",
+                    json!({"database": database, "format": "csv", "table": "csv_target"})
+                        .to_string(),
+                ),
+        )
+        .send()
+        .await
+        .expect("csv preview")
+        .json::<Value>()
+        .await
+        .expect("csv preview json");
+    assert_eq!(preview["columns"], json!(["id", "name", "price"]));
+    assert_eq!(preview["rows"][0], json!(["1", "Widget, Deluxe", "9.50"]));
+
+    let imported = server
+        .client()
+        .post(format!("{}/api/v1/sessions/{session}/import", server.base))
+        .multipart(
+            reqwest::multipart::Form::new()
+                .part(
+                    "file",
+                    reqwest::multipart::Part::bytes(csv).file_name("rows.csv"),
+                )
+                .text(
+                    "config",
+                    json!({"database": database, "format": "csv", "table": "csv_target"})
+                        .to_string(),
+                ),
+        )
+        .send()
+        .await
+        .expect("csv import")
+        .json::<Value>()
+        .await
+        .expect("csv import json");
+    assert_eq!(imported["ok"], true);
+    assert_eq!(imported["rows_imported"], 2);
+    let rows = server
+        .query(
+            &session,
+            &format!("SELECT id, name, price FROM `{database}`.csv_target ORDER BY id"),
+        )
+        .await;
+    assert_eq!(
+        rows["rows"],
+        json!([[1, "Widget, Deluxe", "9.50"], [2, "Plain", "2.25"]])
+    );
+
+    let dump = format!(
+        "-- functional dump\nCREATE TABLE `{database}`.dump_target (id INT PRIMARY KEY, label VARCHAR(20));\nINSERT INTO `{database}`.dump_target VALUES (1, 'one'), (2, 'two');\n"
+    );
+    let dump_preview = server
+        .client()
+        .post(format!(
+            "{}/api/v1/sessions/{session}/import/preview",
+            server.base
+        ))
+        .multipart(
+            reqwest::multipart::Form::new()
+                .part(
+                    "file",
+                    reqwest::multipart::Part::bytes(dump.clone().into_bytes())
+                        .file_name("dump.sql"),
+                )
+                .text(
+                    "config",
+                    json!({"database": database, "format": "mysql_dump"}).to_string(),
+                ),
+        )
+        .send()
+        .await
+        .expect("dump preview")
+        .json::<Value>()
+        .await
+        .expect("dump preview json");
+    assert_eq!(dump_preview["format"], "mysql_dump");
+    assert!(!dump_preview["statements"].as_array().unwrap().is_empty());
+
+    let dump_import = server
+        .client()
+        .post(format!("{}/api/v1/sessions/{session}/import", server.base))
+        .multipart(
+            reqwest::multipart::Form::new()
+                .part(
+                    "file",
+                    reqwest::multipart::Part::bytes(dump.into_bytes()).file_name("dump.sql"),
+                )
+                .text(
+                    "config",
+                    json!({"database": database, "format": "mysql_dump"}).to_string(),
+                ),
+        )
+        .send()
+        .await
+        .expect("dump import")
+        .json::<Value>()
+        .await
+        .expect("dump import json");
+    assert_eq!(dump_import["ok"], true);
+    assert_eq!(dump_import["statements_succeeded"], 2);
+    let dump_rows = server
+        .query(
+            &session,
+            &format!("SELECT label FROM `{database}`.dump_target ORDER BY id"),
+        )
+        .await;
+    assert_eq!(dump_rows["rows"], json!([["one"], ["two"]]));
+
+    let export = server
+        .client()
+        .post(format!("{}/api/v1/sessions/{session}/export", server.base))
+        .json(&json!({"database": database, "table": "csv_target", "format": "delete+insert"}))
+        .send()
+        .await
+        .expect("export")
+        .text()
+        .await
+        .expect("export text");
+    assert!(export.contains("DELETE FROM `csv_target`"));
+    assert!(export.contains("INSERT INTO `csv_target`"));
+    assert!(export.contains("'Widget, Deluxe'"));
+    assert!(export.contains("-- Lagun export complete: 2 rows"));
+
+    server
+        .execute(&session, &format!("DROP DATABASE `{database}`"))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires MariaDB on 127.0.0.1:3307"]
+async fn session_lifecycle_probe_and_static_shell() {
+    require_mysql();
+    let server = TestServer::start(None, &[]).await;
+
+    let config: Value = server
+        .client()
+        .get(format!("{}/api/v1/config/server", server.base))
+        .send()
+        .await
+        .expect("server config")
+        .json()
+        .await
+        .expect("server config json");
+    assert_eq!(config["ldap_enabled"], false);
+    assert_eq!(config["is_admin"], false);
+    assert_eq!(config["query_max_result_rows"], 1_000_000);
+
+    let probe = server
+        .client()
+        .post(format!("{}/api/v1/sessions/probe", server.base))
+        .json(&json!({
+            "host": MYSQL_HOST,
+            "port": MYSQL_PORT,
+            "username": MYSQL_USER,
+            "password": MYSQL_PASSWORD
+        }))
+        .send()
+        .await
+        .expect("probe")
+        .json::<Value>()
+        .await
+        .expect("probe json");
+    assert_eq!(probe["ok"], true);
+    assert!(
+        probe["server_version"]
+            .as_str()
+            .unwrap()
+            .contains("MariaDB")
+    );
+    assert!(
+        probe["databases"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("dev"))
+    );
+
+    let bad_probe = server
+        .client()
+        .post(format!("{}/api/v1/sessions/probe", server.base))
+        .json(&json!({
+            "host": MYSQL_HOST,
+            "port": MYSQL_PORT,
+            "username": MYSQL_USER,
+            "password": "wrong-password"
+        }))
+        .send()
+        .await
+        .expect("bad probe")
+        .json::<Value>()
+        .await
+        .expect("bad probe json");
+    assert_eq!(bad_probe["ok"], false);
+
+    let session = server.create_session("dev").await;
+    let renamed = server
+        .client()
+        .put(format!("{}/api/v1/sessions/{session}", server.base))
+        .json(&json!({"name": "renamed functional session"}))
+        .send()
+        .await
+        .expect("rename")
+        .json::<Value>()
+        .await
+        .expect("rename json");
+    assert_eq!(renamed["name"], "renamed functional session");
+    let tested = server
+        .client()
+        .post(format!("{}/api/v1/sessions/{session}/test", server.base))
+        .send()
+        .await
+        .expect("test session")
+        .json::<Value>()
+        .await
+        .expect("test session json");
+    assert_eq!(tested["ok"], true);
+    let deleted = server
+        .client()
+        .delete(format!("{}/api/v1/sessions/{session}", server.base))
+        .send()
+        .await
+        .expect("delete session");
+    assert_eq!(deleted.status(), 204);
+    let missing = server
+        .client()
+        .get(format!("{}/api/v1/sessions/{session}", server.base))
+        .send()
+        .await
+        .expect("missing session");
+    assert_eq!(missing.status(), 404);
+
+    let shell = server
+        .client()
+        .get(format!("{}/", server.base))
+        .send()
+        .await
+        .expect("shell")
+        .text()
+        .await
+        .expect("shell text");
+    assert!(shell.contains("id=\"root\""));
+    let asset_path = shell
+        .split("src=\"/")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("script asset path in the shell");
+    let asset = server
+        .client()
+        .get(format!("{}/{}", server.base, asset_path))
+        .send()
+        .await
+        .expect("asset");
+    assert_eq!(asset.status(), 200);
+    assert_eq!(
+        asset
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("public, max-age=31536000, immutable")
+    );
+    let api_404 = server
+        .client()
+        .get(format!("{}/api/v1/does-not-exist", server.base))
+        .send()
+        .await
+        .expect("api 404");
+    assert_eq!(api_404.status(), 404);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires MariaDB on 127.0.0.1:3307"]
+async fn query_guardrails_reject_multi_statement_and_duplicate_execution_ids() {
+    require_mysql();
+    let server = TestServer::start(None, &[]).await;
+    let database = database_name("lagun_guard");
+    let session = server.create_session("dev").await;
+    server
+        .execute(&session, &format!("CREATE DATABASE `{database}`"))
+        .await;
+    server
+        .execute(
+            &session,
+            &format!("CREATE TABLE `{database}`.guard (id INT PRIMARY KEY)"),
+        )
+        .await;
+
+    let rejected = server
+        .query(
+            &session,
+            &format!("INSERT INTO `{database}`.guard VALUES (1); DROP TABLE `{database}`.guard"),
+        )
+        .await;
+    assert!(
+        rejected["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("Multiple statements"))
+    );
+    let still_there = server
+        .query(
+            &session,
+            &format!("SELECT COUNT(*) FROM `{database}`.guard"),
+        )
+        .await;
+    assert!(still_there["error"].is_null(), "{still_there}");
+    assert_eq!(still_there["rows"], json!([[0]]));
+
+    server
+        .execute(
+            &session,
+            &format!("INSERT INTO `{database}`.guard VALUES (1),(2),(3),(4),(5)"),
+        )
+        .await;
+    let limited = server
+        .query_with(
+            &session,
+            &format!("SELECT id FROM `{database}`.guard ORDER BY id"),
+            json!({"limit": 2}),
+        )
+        .await;
+    assert_eq!(limited["rows"], json!([[1], [2]]));
+    assert_eq!(limited["row_count"], 2);
+
+    let client = server.client();
+    let url = format!("{}/api/v1/sessions/{session}/query", server.base);
+    let long = tokio::spawn({
+        let client = client.clone();
+        async move {
+            client
+                .post(url)
+                .json(&json!({"sql": "SELECT SLEEP(1)", "execution_id": "duplicate"}))
+                .send()
+                .await
+                .expect("long duplicate query")
+                .status()
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let duplicate = client
+        .post(format!("{}/api/v1/sessions/{session}/query", server.base))
+        .json(&json!({"sql": "SELECT 1", "execution_id": "duplicate"}))
+        .send()
+        .await
+        .expect("duplicate execution");
+    assert_eq!(duplicate.status(), 409);
+    assert_eq!(long.await.expect("join long duplicate"), 200);
+
+    let none_active = client
+        .delete(format!("{}/api/v1/sessions/{session}/query", server.base))
+        .send()
+        .await
+        .expect("kill idle")
+        .json::<Value>()
+        .await
+        .expect("kill idle json");
+    assert_eq!(none_active["ok"], false);
+    assert_eq!(none_active["error"], "No active query");
+
+    server
+        .execute(&session, &format!("DROP DATABASE `{database}`"))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires MariaDB on 127.0.0.1:3307"]
+async fn managed_connection_ceiling_and_admin_inventory() {
+    require_mysql();
+    let directory = tempfile::tempdir().expect("managed temp");
+    let ldap_path = directory.path().join("ldapgate.yaml");
+    std::fs::write(
+        &ldap_path,
+        "ldap:\n  allowed_users:\n    - alice\n    - bob\nproxy:\n  idle_timeout: 600\n",
+    )
+    .expect("ldap config");
+    let connections_path = directory.path().join("connections.yaml");
+    std::fs::write(
+        &connections_path,
+        "connections:\n  - id: shared\n    name: Shared\n    host: 127.0.0.1\n    port: 3307\n    username: dev\n    password_env: SHARED_DB_PASSWORD\n    default_db: dev\n    selected_databases:\n      - dev\n    allowed_users:\n      - alice\n",
+    )
+    .expect("connections config");
+    let server = TestServer::start_with(
+        Some(&ldap_path),
+        &["bob"],
+        Some(&connections_path),
+        &[("SHARED_DB_PASSWORD", "dev")],
+    )
+    .await;
+    let client = server.client();
+
+    let sessions: Value = client
+        .get(format!("{}/api/v1/sessions", server.base))
+        .header("x-forwarded-user", "alice")
+        .send()
+        .await
+        .expect("alice sessions")
+        .json()
+        .await
+        .expect("alice sessions json");
+    assert_eq!(sessions.as_array().unwrap().len(), 1);
+    assert_eq!(sessions[0]["name"], "Shared");
+    assert_eq!(sessions[0]["managed"], true);
+    assert_eq!(sessions[0]["managed_selected_databases"], json!(["dev"]));
+    let shared_id = sessions[0]["id"].as_str().unwrap().to_string();
+
+    let narrowed = client
+        .put(format!("{}/api/v1/sessions/{shared_id}", server.base))
+        .header("x-forwarded-user", "alice")
+        .json(&json!({"selected_databases": ["dev"]}))
+        .send()
+        .await
+        .expect("narrow scope");
+    assert_eq!(narrowed.status(), 200);
+    let widened = client
+        .put(format!("{}/api/v1/sessions/{shared_id}", server.base))
+        .header("x-forwarded-user", "alice")
+        .json(&json!({"selected_databases": ["typeprobe"]}))
+        .send()
+        .await
+        .expect("widen scope");
+    assert_eq!(widened.status(), 403);
+
+    let in_scope = client
+        .post(format!("{}/api/v1/sessions/{shared_id}/query", server.base))
+        .header("x-forwarded-user", "alice")
+        .json(&json!({"sql": "SELECT 1"}))
+        .send()
+        .await
+        .expect("in scope query")
+        .json::<Value>()
+        .await
+        .expect("in scope json");
+    assert!(in_scope["error"].is_null(), "{in_scope}");
+    let out_of_scope = client
+        .post(format!("{}/api/v1/sessions/{shared_id}/query", server.base))
+        .header("x-forwarded-user", "alice")
+        .json(&json!({"sql": "SELECT 1", "database": "typeprobe"}))
+        .send()
+        .await
+        .expect("out of scope query");
+    assert_eq!(out_of_scope.status(), 403);
+
+    let inventory: Value = client
+        .get(format!("{}/api/v1/admin/connections", server.base))
+        .header("x-forwarded-user", "bob")
+        .send()
+        .await
+        .expect("admin connections")
+        .json()
+        .await
+        .expect("admin connections json");
+    assert_eq!(inventory["items"][0]["name"], "Shared");
+    assert_eq!(inventory["items"][0]["shared_user_count"], 1);
+    let overview: Value = client
+        .get(format!("{}/api/v1/admin/overview", server.base))
+        .header("x-forwarded-user", "bob")
+        .send()
+        .await
+        .expect("admin overview")
+        .json()
+        .await
+        .expect("admin overview json");
+    assert_eq!(overview["managed_connection_count"], 1);
+    assert_eq!(overview["private_connection_count"], 0);
 }

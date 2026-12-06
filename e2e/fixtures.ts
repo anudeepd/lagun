@@ -2,7 +2,7 @@
  * Shared fixtures and helpers for Playwright e2e tests.
  *
  * Assumes the following are already running before tests start:
- *   - MySQL on E2E_MYSQL_PORT (default 3307) with user/pass/db = test/test/test
+ *   - MySQL on E2E_MYSQL_PORT (default 3307) with user/pass/db = dev/dev/dev
  *   - lagun serve on http://127.0.0.1:8080
  *
  * Set environment variables to override:
@@ -44,7 +44,9 @@ export async function createTestSession(page: Page): Promise<string> {
       password: E2E_PASS,
     },
   })
+  if (!res.ok()) throw new Error(`create session failed: ${await res.text()}`)
   const session = await res.json()
+  expect(session.id).toBeTruthy()
   return session.id
 }
 
@@ -53,33 +55,40 @@ export async function deleteTestSession(page: Page, sessionId: string) {
   await page.request.delete(`/api/v1/sessions/${sessionId}`)
 }
 
+/** Run a setup query and fail the fixture if the database rejected it. */
+async function setupQuery(page: Page, sessionId: string, sql: string) {
+  const response = await page.request.post(`/api/v1/sessions/${sessionId}/query`, {
+    data: { sql },
+  })
+  if (!response.ok()) {
+    throw new Error(`setup query failed: ${await response.text()}`)
+  }
+  const body = await response.json()
+  if (body.error) throw new Error(`setup query failed: ${body.error}`)
+}
+
 /** Seed the e2e_test database with a `products` table. */
 export async function seedDatabase(page: Page, sessionId: string) {
-  // Create the database via a raw query
-  await page.request.post(`/api/v1/sessions/${sessionId}/query`, {
-    data: { sql: 'CREATE DATABASE IF NOT EXISTS `e2e_test`' },
-  })
-  await page.request.post(`/api/v1/sessions/${sessionId}/query`, {
-    data: {
-      sql: `CREATE TABLE IF NOT EXISTS e2e_test.products (
-              id INT AUTO_INCREMENT PRIMARY KEY,
-              title VARCHAR(200) NOT NULL,
-              price DECIMAL(10,2)
-            ) ENGINE=InnoDB`,
-    },
-  })
+  await setupQuery(page, sessionId, 'CREATE DATABASE IF NOT EXISTS `e2e_test`')
+  await setupQuery(
+    page,
+    sessionId,
+    `CREATE TABLE IF NOT EXISTS e2e_test.products (
+       id INT AUTO_INCREMENT PRIMARY KEY,
+       title VARCHAR(200) NOT NULL,
+       price DECIMAL(10,2)
+     ) ENGINE=InnoDB`
+  )
   // Reset before seeding: without this each test appends three more rows to
   // whatever earlier runs left behind, and a spec that asserts on "the first
   // row" is then at the mercy of an unordered SELECT.
-  await page.request.post(`/api/v1/sessions/${sessionId}/query`, {
-    data: { sql: 'TRUNCATE TABLE e2e_test.products' },
-  })
-  await page.request.post(`/api/v1/sessions/${sessionId}/query`, {
-    data: {
-      sql: `INSERT INTO e2e_test.products (title, price)
-            VALUES ('Widget', 9.99), ('Gadget', 19.99), ('Doohickey', 4.99)`,
-    },
-  })
+  await setupQuery(page, sessionId, 'TRUNCATE TABLE e2e_test.products')
+  await setupQuery(
+    page,
+    sessionId,
+    `INSERT INTO e2e_test.products (title, price)
+       VALUES ('Widget', 9.99), ('Gadget', 19.99), ('Doohickey', 4.99)`
+  )
 }
 
 /** Drop the e2e_test database. */

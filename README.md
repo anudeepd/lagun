@@ -235,15 +235,16 @@ cd frontend && npm run dev          # Vite on :5173, proxying /api to :8000
 ### Tests
 
 ```bash
-cargo test                                  # unit tests, no database needed
-cargo test --test integration -- --ignored  # real MariaDB on :3307
-make e2e                                    # Playwright against the release binary
-python3 tools/differential.py               # compare against a Python server
+cargo test                                  # 22 unit tests, no database needed
+cargo test --test integration -- --ignored  # 12 live API tests on real MariaDB
+make e2e                                    # 64 Playwright user journeys
+python3 tools/differential.py               # 32 API cases against a Python server
 ```
 
 The differential harness expects a Python server on `:8081` and a Rust server
 on `:8080`, both pointed at the same MariaDB. It normalizes ids and timings and
-reports any response difference in 32 API cases.
+reports any response difference in 32 API cases. The full behavior matrix is in
+[docs/TESTING.md](docs/TESTING.md).
 
 ## Architecture
 
