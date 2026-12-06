@@ -177,7 +177,10 @@ The admin console edits `ldap.allowed_users` in the LDAPGate YAML atomically.
 It writes a `.bak-*` file next to the config, replaces the file with `rename`,
 and rejects a mutation whose expected fingerprint is stale. Administrator names
 come from `--admin-user`/`LAGUN_ADMIN_USERS` and cannot be removed through the
-console.
+console. LDAPGate reads the file at startup, so restart or reload it after a
+change. Its signed cookies live in the proxy process, so Lagun reports
+`revoked_sessions: 0`; rotate the proxy session secret or wait for the cookie
+lifetime to end when a user must be cut off immediately.
 
 Connection backup export and import are refused in LDAP mode.
 

@@ -178,7 +178,9 @@ pub async fn add_user(
         ok: true,
         username,
         policy_state: "allowed".to_string(),
-        restart_required: false,
+        // The allowlist file is read by the standalone LDAPGate process. It
+        // must reload or restart before the new user can log in.
+        restart_required: true,
         fingerprint: mutation.fingerprint,
     }))
 }
@@ -215,7 +217,7 @@ pub async fn remove_user(
         ok: true,
         username,
         policy_state: "removed".to_string(),
-        restart_required: false,
+        restart_required: true,
         revoked_sessions: 0,
         fingerprint: mutation.fingerprint,
     }))

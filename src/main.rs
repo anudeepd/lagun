@@ -262,18 +262,18 @@ fn run_audit(args: AuditArgs) -> anyhow::Result<()> {
         .enable_all()
         .build()?;
     runtime.block_on(async move {
-        let config = Arc::new(lagun::config::Config::from_env()?);
-        let state = lagun::state::AppState::new(config).await?;
+        let config = lagun::config::Config::from_env()?;
+        let crypto = lagun::crypto::Crypto::new(config.crypto.clone());
+        let store = lagun::store::Store::open(&config.db_path, crypto, config.sqlite_busy).await?;
         match args.command {
             Some(AuditCommand::Purge { older_than }) => {
                 let cutoff = (chrono::Utc::now() - chrono::Duration::days(older_than as i64))
                     .to_rfc3339_opts(chrono::SecondsFormat::Micros, false);
-                let removed = state.store.purge_audit(&cutoff).await?;
+                let removed = store.purge_audit(&cutoff).await?;
                 println!("Purged {removed} audit events");
             }
             None => {
-                let events = state
-                    .store
+                let events = store
                     .list_audit(
                         args.user.as_deref(),
                         args.since.as_deref(),
@@ -302,7 +302,7 @@ fn run_audit(args: AuditArgs) -> anyhow::Result<()> {
                 }
             }
         }
-        state.shutdown().await;
+        store.close().await;
         Ok::<(), anyhow::Error>(())
     })
 }
