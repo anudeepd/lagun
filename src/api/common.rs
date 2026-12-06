@@ -108,6 +108,11 @@ pub fn quote_ident(name: &str) -> Result<String, ApiError> {
     crate::db::util::quote_ident(name).map_err(|error| ApiError::bad_request(error.to_string()))
 }
 
+pub fn header_value_or(value: &str, fallback: &'static str) -> axum::http::HeaderValue {
+    axum::http::HeaderValue::from_str(value)
+        .unwrap_or_else(|_| axum::http::HeaderValue::from_static(fallback))
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
@@ -159,5 +164,24 @@ mod tests {
         assert_eq!(error.to_string(), "Query cancelled");
         let error = exec_error(ExecFailure::Mysql("boom".into()));
         assert_eq!(error.to_string(), "boom");
+    }
+}
+
+#[cfg(test)]
+mod header_tests {
+    use axum::http::{HeaderValue, header};
+
+    use super::*;
+
+    #[test]
+    fn header_value_or_uses_the_fallback_for_invalid_values() {
+        let value = header_value_or("application/json", "application/octet-stream");
+        assert_eq!(value, HeaderValue::from_static("application/json"));
+        let fallback = header_value_or("bad\nvalue", "application/octet-stream");
+        assert_eq!(
+            fallback,
+            HeaderValue::from_static("application/octet-stream")
+        );
+        let _ = header::CONTENT_TYPE;
     }
 }

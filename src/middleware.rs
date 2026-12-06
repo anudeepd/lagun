@@ -246,7 +246,7 @@ pub async fn request_id(request: Request, next: Next) -> Response {
         .map(str::to_string)
         .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string()[..12].to_string());
     let mut response = next.run(request).await;
-    let value = HeaderValue::from_str(&candidate).expect("request id is a valid header value");
+    let value = crate::api::common::header_value_or(&candidate, "invalid");
     response
         .headers_mut()
         .entry("x-request-id")

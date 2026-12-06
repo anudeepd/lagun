@@ -236,14 +236,15 @@ async fn start_export(
     let mut response = Body::from_stream(ReceiverStream::new(receiver)).into_response();
     response.headers_mut().insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_str(&media)
-            .unwrap_or(HeaderValue::from_static("application/octet-stream")),
+        crate::api::common::header_value_or(&media, "application/octet-stream"),
     );
-    if let Ok(value) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
-        response
-            .headers_mut()
-            .insert(header::CONTENT_DISPOSITION, value);
-    }
+    let value = crate::api::common::header_value_or(
+        &format!("attachment; filename=\"{filename}\""),
+        "attachment",
+    );
+    response
+        .headers_mut()
+        .insert(header::CONTENT_DISPOSITION, value);
     Ok(response)
 }
 
