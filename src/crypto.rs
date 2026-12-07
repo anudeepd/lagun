@@ -201,9 +201,9 @@ fn wait_for_fault_hook_release(variable: &str, path: &Path) {
     let Ok(spec) = std::env::var(variable) else {
         return;
     };
-    let Some((target, signal)) = spec.split_once('\n') else {
-        return;
-    };
+    let (target, signal) = spec
+        .split_once('\n')
+        .expect("fault hook spec must contain a newline");
     if Path::new(target) != path {
         return;
     }
@@ -785,6 +785,10 @@ mod tests {
                 std::fs::remove_dir(&signal).unwrap();
             })
         };
+        // A different key path must skip the rendezvous.
+        let other = directory.path().join("other.key");
+        std::fs::write(&other, "").unwrap();
+        assert!(read_or_create_key_file(&other).is_ok());
         assert!(read_or_create_key_file(&remove_error).is_err());
         replacer.join().unwrap();
         unsafe { std::env::remove_var("LAGUN_TEST_KEY_FILE_REMOVE_RACE_RENDEZVOUS") };
