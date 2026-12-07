@@ -20,9 +20,18 @@ start() {
   fi
   if [[ ! -d "$DATA/mysql" ]]; then
     mkdir -p "$DATA" "$RUN"
-    "$(command -v mariadb-install-db || command -v mysql_install_db)" \
-      --no-defaults --user="$(id -un)" --datadir="$DATA" \
-      --auth-root-authentication-method=normal --skip-test-db >/dev/null
+    INSTALL="$(command -v mariadb-install-db || command -v mysql_install_db)"
+    if [[ "${CI:-}" == "true" ]]; then
+      # GitHub runners are not root, but the Debian installer wants to chown
+      # the packaged plugin directory. Initialize as root, then hand the data
+      # directory to the runner that will own the server process.
+      sudo "$INSTALL" --no-defaults --user=mysql --datadir="$DATA" \
+        --auth-root-authentication-method=normal --skip-test-db >/dev/null
+      sudo chown -R "$(id -u):$(id -g)" "$DATA" "$RUN"
+    else
+      "$INSTALL" --no-defaults --user="$(id -un)" --datadir="$DATA" \
+        --auth-root-authentication-method=normal --skip-test-db >/dev/null
+    fi
   fi
   mkdir -p "$RUN"
   "$SERVER" --no-defaults --datadir="$DATA" --port="$PORT" \
