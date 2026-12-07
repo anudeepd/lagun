@@ -379,8 +379,10 @@ mod scope_tests {
         assert!(!is_default_database_in_scope(&scoped, Some("other")));
     }
 
+    #[cfg(feature = "ldap")]
     struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
 
+    #[cfg(feature = "ldap")]
     impl EnvGuard {
         fn new() -> Self {
             Self(Vec::new())
@@ -397,6 +399,7 @@ mod scope_tests {
         }
     }
 
+    #[cfg(feature = "ldap")]
     impl Drop for EnvGuard {
         fn drop(&mut self) {
             for (key, value) in self.0.drain(..) {
