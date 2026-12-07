@@ -8119,7 +8119,7 @@ async fn row_writes_cover_timeouts_no_keys_and_echo_limits() {
     server
         .query_with(
             &admin,
-            "CREATE TRIGGER slow_many_delete BEFORE DELETE ON many FOR EACH ROW SET @slept = SLEEP(1)",
+            "CREATE TRIGGER slow_many_delete BEFORE DELETE ON many FOR EACH ROW SET @slept = IF(OLD.id > 0, SLEEP(1), 0)",
             json!({"database": database}),
         )
         .await;
