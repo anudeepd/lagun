@@ -16,6 +16,15 @@ jobs:
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y mariadb-server
 
+      - name: Allow the private MariaDB data directory
+        run: |
+          sudo systemctl stop mariadb || true
+          if [ -f /etc/apparmor.d/usr.sbin.mariadbd ]; then
+            sudo mkdir -p /etc/apparmor.d/disable
+            sudo ln -sf /etc/apparmor.d/usr.sbin.mariadbd /etc/apparmor.d/disable/
+            sudo apparmor_parser -R /etc/apparmor.d/usr.sbin.mariadbd
+          fi
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -159,6 +168,15 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y mariadb-server
+
+      - name: Allow the private MariaDB data directory
+        run: |
+          sudo systemctl stop mariadb || true
+          if [ -f /etc/apparmor.d/usr.sbin.mariadbd ]; then
+            sudo mkdir -p /etc/apparmor.d/disable
+            sudo ln -sf /etc/apparmor.d/usr.sbin.mariadbd /etc/apparmor.d/disable/
+            sudo apparmor_parser -R /etc/apparmor.d/usr.sbin.mariadbd
+          fi
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
