@@ -27,7 +27,7 @@ Build from source. You need Rust 1.88 or newer and Node 20.19 or newer.
 
 ```bash
 cd frontend && npm ci && npm run build && cd ..
-cargo build --release
+cargo build --release --features ldap
 ./target/release/lagun serve
 ```
 
