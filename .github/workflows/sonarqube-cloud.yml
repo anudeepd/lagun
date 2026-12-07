@@ -64,6 +64,9 @@ jobs:
         working-directory: e2e
         run: npx playwright install --with-deps chromium firefox
 
+      - name: Start MariaDB for integration tests
+        run: LAGUN_MYSQL_BASE=/tmp ./scripts/dev-mysql.sh start
+
       - name: Run Rust tests with line and branch coverage
         run: ./scripts/rust-coverage.sh
 
