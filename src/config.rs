@@ -346,6 +346,7 @@ mod tests {
 
     const CONFIG_ENV: &[&str] = &[
         "HOME",
+        "USERPROFILE",
         "LAGUN_DB",
         "LAGUN_LDAP_CONFIG",
         "LAGUN_ADMIN_USERS",
@@ -486,18 +487,22 @@ mod tests {
         guard.set("HOME", &home);
 
         assert_eq!(home_dir(), PathBuf::from(&home));
-        assert_eq!(shellexpand_home("~"), home);
+        assert_eq!(PathBuf::from(shellexpand_home("~")), PathBuf::from(&home));
         assert_eq!(
-            shellexpand_home("~/nested/file"),
-            format!("{home}/nested/file")
+            PathBuf::from(shellexpand_home("~/nested/file")),
+            PathBuf::from(&home).join("nested").join("file")
         );
         assert_eq!(shellexpand_home("~user/file"), "~user/file");
         assert_eq!(shellexpand_home("/absolute"), "/absolute");
 
         guard.unset("HOME");
+        guard.unset("USERPROFILE");
         assert_eq!(home_dir(), PathBuf::from("."));
-        assert_eq!(shellexpand_home("~"), ".");
-        assert_eq!(shellexpand_home("~/x"), "./x");
+        assert_eq!(PathBuf::from(shellexpand_home("~")), PathBuf::from("."));
+        assert_eq!(
+            PathBuf::from(shellexpand_home("~/x")),
+            PathBuf::from(".").join("x")
+        );
         guard.set("HOME", &home);
 
         // Unset and all-empty lists fall back to loopback proxies.
