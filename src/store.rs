@@ -81,14 +81,15 @@ impl Store {
         max_connections: u32,
     ) -> StoreResult<Self> {
         if let Some(parent) = path.parent() {
-            if let Err(error) = std::fs::create_dir_all(parent) {
+            if let Err(error) = tokio::fs::create_dir_all(parent).await {
                 tracing::warn!(path = %parent.display(), error = %error, "could not create the store directory");
             } else {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
                     let _ =
-                        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                        tokio::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                            .await;
                 }
             }
         }
