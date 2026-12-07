@@ -6,9 +6,10 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DATA="$ROOT/.dev/mysql/data"
-RUN="$ROOT/.dev/mysql/run"
-LOG="$ROOT/.dev/mysql/server.log"
+BASE="${LAGUN_MYSQL_BASE:-$ROOT}"
+DATA="$BASE/.dev/mysql/data"
+RUN="$BASE/.dev/mysql/run"
+LOG="$BASE/.dev/mysql/server.log"
 PORT="${LAGUN_DEV_MYSQL_PORT:-3307}"
 SOCKET="$RUN/mysql.sock"
 PIDFILE="$RUN/mysql.pid"
@@ -27,10 +28,10 @@ start() {
       # GitHub runners are not root, but the Debian installer wants to chown
       # the packaged plugin directory. Initialize as root, then hand the data
       # directory to the runner that will own the server process.
-      sudo chown -R mysql:mysql "$ROOT/.dev"
+      sudo chown -R mysql:mysql "$BASE/.dev"
       sudo "$INSTALL" --no-defaults --user=mysql --datadir="$DATA" \
         --auth-root-authentication-method=normal --skip-test-db >/dev/null
-      sudo chown -R "$(id -u):$(id -g)" "$ROOT/.dev"
+      sudo chown -R "$(id -u):$(id -g)" "$BASE/.dev"
     else
       "$INSTALL" --no-defaults --user="$(id -un)" --datadir="$DATA" \
         --auth-root-authentication-method=normal --skip-test-db >/dev/null
@@ -38,7 +39,7 @@ start() {
   fi
   mkdir -p "$RUN"
   echo "private MariaDB user: $(id -un) $(id -u):$(id -g)"
-  ls -ld "$ROOT" "$ROOT/.dev" "$ROOT/.dev/mysql" "$DATA" || true
+  ls -ld "$ROOT" "$BASE/.dev" "$ROOT/.dev/mysql" "$DATA" || true
   "$SERVER" --no-defaults --datadir="$DATA" --port="$PORT" \
     --bind-address=127.0.0.1 --socket="$SOCKET" --pid-file="$PIDFILE" \
     --log-error="$LOG" --skip-name-resolve --max-connections=500 &
