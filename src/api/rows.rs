@@ -482,6 +482,12 @@ async fn row_delete_inner(
     let mut total = 0i64;
     for statement in &statements {
         if started.elapsed() > state.config.query_max_runtime {
+            // The integration test uses this marker to prove this branch ran
+            // rather than a statement timeout that returns the same error.
+            #[cfg(feature = "test-faults")]
+            let _ = std::env::var("LAGUN_TEST_DELETE_DEADLINE_MARKER")
+                .ok()
+                .map(|marker| std::fs::write(marker, b"deadline"));
             let _ = run_statement(lease, "ROLLBACK", state.config.query_max_runtime).await;
             return Err(RowOpError::Timeout(format!(
                 "Delete exceeded the {}-second limit and was rolled back.",
