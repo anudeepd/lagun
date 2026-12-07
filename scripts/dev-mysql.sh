@@ -27,6 +27,7 @@ start() {
       # GitHub runners are not root, but the Debian installer wants to chown
       # the packaged plugin directory. Initialize as root, then hand the data
       # directory to the runner that will own the server process.
+      sudo chown -R mysql:mysql "$ROOT/.dev"
       sudo "$INSTALL" --no-defaults --user=mysql --datadir="$DATA" \
         --auth-root-authentication-method=normal --skip-test-db >/dev/null
       sudo chown -R "$(id -u):$(id -g)" "$ROOT/.dev"
