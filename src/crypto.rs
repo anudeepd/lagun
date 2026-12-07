@@ -719,6 +719,47 @@ mod tests {
         assert!(Fernet::new(&key).is_some());
     }
 
+    #[cfg(feature = "test-faults")]
+    #[test]
+    #[serial]
+    fn key_file_races_surface_errors_other_than_missing_or_existing() {
+        let directory = tempfile::tempdir().unwrap();
+
+        // Replacing the empty key file with a directory makes remove_file fail
+        // with an error other than NotFound.
+        let remove_error = directory.path().join("remove-error.key");
+        std::fs::write(&remove_error, "").unwrap();
+        unsafe { std::env::set_var("LAGUN_TEST_KEY_FILE_REMOVE_RACE_MS", "200") };
+        let replacer = {
+            let path = remove_error.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                std::fs::remove_file(&path).unwrap();
+                std::fs::create_dir(&path).unwrap();
+            })
+        };
+        assert!(read_or_create_key_file(&remove_error).is_err());
+        replacer.join().unwrap();
+        unsafe { std::env::remove_var("LAGUN_TEST_KEY_FILE_REMOVE_RACE_MS") };
+
+        // Removing the parent directory makes create_key_file fail with an
+        // error other than AlreadyExists.
+        let vanishing = directory.path().join("vanishing");
+        std::fs::create_dir(&vanishing).unwrap();
+        let create_error = vanishing.join("master.key");
+        unsafe { std::env::set_var("LAGUN_TEST_KEY_FILE_RACE_MS", "200") };
+        let remover = {
+            let parent = vanishing.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                std::fs::remove_dir(&parent).unwrap();
+            })
+        };
+        assert!(read_or_create_key_file(&create_error).is_err());
+        remover.join().unwrap();
+        unsafe { std::env::remove_var("LAGUN_TEST_KEY_FILE_RACE_MS") };
+    }
+
     #[test]
     #[serial]
     fn os_keyring_uses_the_mock_store_without_prompting() {
