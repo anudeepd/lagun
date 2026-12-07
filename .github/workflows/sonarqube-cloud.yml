@@ -1,0 +1,103 @@
+name: SonarQube Cloud
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+jobs:
+  analyze:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Install MariaDB for integration and e2e coverage
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y mariadb-server apparmor-utils
+
+      - name: Allow the private MariaDB data directory
+        run: |
+          sudo systemctl stop mariadb || true
+          sudo systemctl stop apparmor || true
+          sudo aa-teardown || true
+          sudo aa-complain /usr/sbin/mariadbd || true
+          for profile in /etc/apparmor.d/usr.sbin.mariadbd /etc/apparmor.d/mariadbd; do
+            if [ -f "$profile" ]; then
+              sudo mkdir -p /etc/apparmor.d/disable
+              sudo ln -sf "$profile" /etc/apparmor.d/disable/
+              sudo apparmor_parser -R "$profile" || true
+            fi
+          done
+
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: llvm-tools-preview
+
+      - uses: taiki-e/install-action@cargo-llvm-cov
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            e2e/package-lock.json
+
+      - name: Install frontend and e2e dependencies
+        run: |
+          npm ci --prefix frontend
+          npm ci --prefix e2e
+
+      - name: Install browsers
+        working-directory: e2e
+        run: npx playwright install --with-deps chromium firefox
+
+      - name: Run Rust tests with line and branch coverage
+        run: ./scripts/rust-coverage.sh
+
+      - name: Run frontend tests with coverage
+        run: npm --prefix frontend run test:coverage
+
+      - name: Normalize LCOV source paths for SonarQube Cloud
+        run: node scripts/normalize-sonar-lcov.mjs coverage/rust.lcov coverage/frontend/lcov.info
+
+      - name: Verify Sonar coverage reports
+        run: |
+          set -euo pipefail
+          test -s coverage/rust.lcov
+          test -s coverage/frontend/lcov.info
+          grep -q '^SF:src/' coverage/rust.lcov
+          grep -q '^DA:' coverage/rust.lcov
+          grep -q '^BRDA:' coverage/rust.lcov
+          if grep -q '^SF:/' coverage/rust.lcov; then
+            echo "::error::Rust coverage contains absolute source paths"
+            exit 1
+          fi
+
+      - name: Authenticate to SonarQube Cloud
+        id: sonar-auth
+        uses: SonarSource/sonarqube-auth-action@v1
+
+      - name: SonarQube Cloud scan
+        uses: SonarSource/sonarqube-scan-action@v7
+        with:
+          skipSignatureVerification: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Wait for SonarQube Cloud quality gate
+        uses: SonarSource/sonarqube-quality-gate-action@v1
+        with:
+          pollingTimeoutSec: 600

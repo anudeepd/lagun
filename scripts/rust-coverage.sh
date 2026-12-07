@@ -29,6 +29,10 @@ cargo +nightly llvm-cov clean --workspace
 rm -rf "$TARGET/debug/build/lagun"
 cargo +nightly llvm-cov --branch --no-report --features test-faults --lib
 cargo +nightly llvm-cov --branch --no-report --features test-faults --test integration -- --ignored --test-threads=1
+# The release binary compiles the embedded LDAP middleware. Cover that build
+# too, or Sonar counts every feature-gated file as uncovered.
+cargo +nightly llvm-cov --branch --no-report --features ldap,test-faults --lib
+cargo +nightly llvm-cov --branch --no-report --features ldap,test-faults --test integration -- embedded_ldap_login_and_admin_policy_are_live --ignored --test-threads=1
 
 SERVER_BIN="$(
   find "$TARGET/debug/build/lagun" -path '*/out/*' -type f -perm -111 -name 'lagun' \
