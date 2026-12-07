@@ -8115,11 +8115,25 @@ async fn row_writes_cover_timeouts_no_keys_and_echo_limits() {
         )
         .await;
     // Slow the delete by construction so the runtime budget, not machine
-    // speed, decides when it trips.
+    // speed, decides when it trips. The marker table is MyISAM, so its rows
+    // survive the InnoDB rollback and prove the trigger reached id 1.
+    server
+        .execute(
+            &admin,
+            &format!("CREATE TABLE `{database}`.many_marker (id INT) ENGINE=MyISAM"),
+        )
+        .await;
     server
         .query_with(
             &admin,
-            "CREATE TRIGGER slow_many_delete BEFORE DELETE ON many FOR EACH ROW SET @slept = IF(OLD.id > 0, SLEEP(1), 0)",
+            "CREATE TRIGGER slow_many_delete_marker BEFORE DELETE ON many FOR EACH ROW INSERT INTO many_marker VALUES (OLD.id)",
+            json!({"database": database}),
+        )
+        .await;
+    server
+        .query_with(
+            &admin,
+            "CREATE TRIGGER slow_many_delete_sleep BEFORE DELETE ON many FOR EACH ROW FOLLOWS slow_many_delete_marker SET @slept = IF(OLD.id > 0, SLEEP(1), 0)",
             json!({"database": database}),
         )
         .await;
@@ -8138,6 +8152,13 @@ async fn row_writes_cover_timeouts_no_keys_and_echo_limits() {
         .query(&session, &format!("SELECT COUNT(*) FROM `{database}`.many"))
         .await;
     assert_eq!(remaining["rows"], json!([[5000]]), "{remaining}");
+    let markers = server
+        .query(
+            &session,
+            &format!("SELECT id FROM `{database}`.many_marker ORDER BY id"),
+        )
+        .await;
+    assert_eq!(markers["rows"], json!([[0], [1]]), "{markers}");
 
     let after = server.query(&session, "SELECT COUNT(*) FROM items").await;
     assert!(after["error"].is_null(), "{after}");
