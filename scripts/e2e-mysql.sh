@@ -27,7 +27,7 @@ start() {
       # directory to the runner that will own the server process.
       sudo "$INSTALL" --no-defaults --user=mysql --datadir="$DATA" \
         --auth-root-authentication-method=normal --skip-test-db >/dev/null
-      sudo chown -R "$(id -u):$(id -g)" "$DATA" "$RUN"
+      sudo chown -R "$(id -u):$(id -g)" "$ROOT/.dev"
     else
       "$INSTALL" --no-defaults --user="$(id -un)" --datadir="$DATA" \
         --auth-root-authentication-method=normal --skip-test-db >/dev/null
