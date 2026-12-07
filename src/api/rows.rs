@@ -485,9 +485,7 @@ async fn row_delete_inner(
             // The integration test uses this marker to prove this branch ran
             // rather than a statement timeout that returns the same error.
             #[cfg(feature = "test-faults")]
-            let _ = std::env::var("LAGUN_TEST_DELETE_DEADLINE_MARKER")
-                .ok()
-                .map(|marker| std::fs::write(marker, b"deadline"));
+            write_delete_deadline_marker().await;
             let _ = run_statement(lease, "ROLLBACK", state.config.query_max_runtime).await;
             return Err(RowOpError::Timeout(format!(
                 "Delete exceeded the {}-second limit and was rolled back.",
@@ -530,6 +528,15 @@ async fn row_delete_inner(
                 RowOpError::Other(message)
             })
         }
+    }
+}
+
+// This hook is test instrumentation; the rollback branch above is covered.
+#[cfg(feature = "test-faults")]
+#[cfg_attr(coverage_nightly, coverage(off))]
+async fn write_delete_deadline_marker() {
+    if let Some(marker) = std::env::var_os("LAGUN_TEST_DELETE_DEADLINE_MARKER") {
+        let _ = tokio::fs::write(marker, b"deadline").await;
     }
 }
 

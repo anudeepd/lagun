@@ -115,11 +115,13 @@ mod tests {
         Store::open(
             &directory.join("lagun.db"),
             crypto,
-            Duration::from_millis(10),
+            // Store::open adds one second to this for pool acquisition.
+            // Leave room for SQLite setup on busy CI runners.
+            Duration::from_secs(30),
             1,
         )
         .await
-        .unwrap()
+        .expect("open audit test store")
     }
 
     fn record(username: &str) -> AuditRecord {
