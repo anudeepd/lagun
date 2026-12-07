@@ -5,7 +5,7 @@
  * changes are staged, they click "Apply", the grid reloads,
  * and the new value is persisted.
  */
-import { dataGridRows, test, expect } from '../fixtures'
+import { dataGridRows, replaceInlineCellText, test, expect } from '../fixtures'
 
 test('edit a cell, click Apply, and verify persistence', async ({ page, sessionId }) => {
   await page.goto('/')
@@ -21,8 +21,7 @@ test('edit a cell, click Apply, and verify persistence', async ({ page, sessionI
   await priceCell.dblclick()
 
   const cellEditor = page.locator('.ag-text-field-input')
-  await cellEditor.waitFor({ state: 'visible', timeout: 5000 })
-  await cellEditor.fill('99.99')
+  await replaceInlineCellText(cellEditor, '99.99')
   await cellEditor.press('Enter')
 
   // The staged-change footer opens the review dialog; the write only happens

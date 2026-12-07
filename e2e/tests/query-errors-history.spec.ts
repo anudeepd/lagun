@@ -37,7 +37,7 @@ test('loads an executed statement from the query log back into the editor', asyn
   await page.keyboard.press(runShortcut)
   await expect(page.locator('.ag-cell', { hasText: '7' })).toBeVisible({ timeout: 10_000 })
 
-  await page.getByText('Query Log').click()
+  await page.getByRole('button', { name: /^Query Log\b/ }).click()
   const entry = page.getByRole('cell', { name: /SELECT 7 AS seven/ })
   await expect(entry).toBeVisible()
   await page.getByRole('button', { name: 'Load into editor' }).last().click()

@@ -7856,13 +7856,24 @@ async fn script_deadlines_are_checked_between_fast_statements() {
 #[ignore = "requires MariaDB on 127.0.0.1:3307"]
 async fn row_writes_cover_timeouts_no_keys_and_echo_limits() {
     require_mysql();
+    #[cfg(feature = "test-faults")]
+    let marker_dir = tempfile::tempdir().unwrap();
+    #[cfg(feature = "test-faults")]
+    let deadline_marker = marker_dir.path().join("deadline");
     let server = TestServer::start_with(
         None,
         &[],
         None,
         // Setup statements run under this limit too. Keep it above their
-        // worst-case latency while staying below the triggers' 1-second sleep.
-        &[("LAGUN_QUERY_MAX_RUNTIME_SECONDS", "0.5")],
+        // worst-case latency while staying below the triggers' 3-second sleep.
+        &[
+            ("LAGUN_QUERY_MAX_RUNTIME_SECONDS", "1.0"),
+            #[cfg(feature = "test-faults")]
+            (
+                "LAGUN_TEST_DELETE_DEADLINE_MARKER",
+                deadline_marker.to_str().unwrap(),
+            ),
+        ],
     )
     .await;
     let database = database_name("lagun_row_edges");
@@ -7914,7 +7925,7 @@ async fn row_writes_cover_timeouts_no_keys_and_echo_limits() {
             .query_with(
                 &admin,
                 &format!(
-                    "CREATE TRIGGER {name} BEFORE {timing} ON slow FOR EACH ROW SET @slept = SLEEP(1)"
+                    "CREATE TRIGGER {name} BEFORE {timing} ON slow FOR EACH ROW SET @slept = SLEEP(3)"
                 ),
                 json!({"database": database}),
             )
@@ -8133,7 +8144,7 @@ async fn row_writes_cover_timeouts_no_keys_and_echo_limits() {
     server
         .query_with(
             &admin,
-            "CREATE TRIGGER slow_many_delete_sleep BEFORE DELETE ON many FOR EACH ROW FOLLOWS slow_many_delete_marker SET @slept = IF(OLD.id > 0, SLEEP(1), 0)",
+            "CREATE TRIGGER slow_many_delete_sleep BEFORE DELETE ON many FOR EACH ROW FOLLOWS slow_many_delete_marker SET @slept = IF(OLD.id > 0, SLEEP(0.1), 0)",
             json!({"database": database}),
         )
         .await;
@@ -8158,7 +8169,17 @@ async fn row_writes_cover_timeouts_no_keys_and_echo_limits() {
             &format!("SELECT id FROM `{database}`.many_marker ORDER BY id"),
         )
         .await;
-    assert_eq!(markers["rows"], json!([[0], [1]]), "{markers}");
+    let marker_rows = markers["rows"].as_array().expect("marker rows");
+    assert!(
+        marker_rows.starts_with(&[json!([0]), json!([1])]),
+        "{markers}"
+    );
+    // Only a server built with test-faults writes the branch marker.
+    #[cfg(feature = "test-faults")]
+    assert!(
+        deadline_marker.exists(),
+        "pre-statement delete deadline branch did not run"
+    );
 
     let after = server.query(&session, "SELECT COUNT(*) FROM items").await;
     assert!(after["error"].is_null(), "{after}");

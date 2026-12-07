@@ -9,6 +9,7 @@
  *   E2E_MYSQL_HOST, E2E_MYSQL_PORT, E2E_MYSQL_USER, E2E_MYSQL_PASS
  */
 import { test as base, expect, type Page } from './coverage-fixture'
+import type { Locator } from '@playwright/test'
 
 export const E2E_HOST = process.env.E2E_MYSQL_HOST ?? '127.0.0.1'
 export const E2E_PORT = parseInt(process.env.E2E_MYSQL_PORT ?? '3306')
@@ -19,6 +20,19 @@ export const runShortcut = process.platform === 'darwin' ? 'Meta+Enter' : 'Contr
 /** Use center rows: selection checkboxes live in AG Grid's pinned-left container. */
 export function dataGridRows(page: Page) {
   return page.locator('.ag-center-cols-container .ag-row')
+}
+
+/** Replace text after the grid finishes positioning the inline editor's caret. */
+export async function replaceInlineCellText(editor: Locator, value: string) {
+  await expect(editor).toBeFocused()
+  // A double click initially selects the existing text. The grid collapses
+  // that selection on the next frame, which can interrupt Playwright's fill.
+  await expect.poll(() => editor.evaluate(element => {
+    const input = element as HTMLInputElement
+    return input.selectionStart === input.value.length && input.selectionEnd === input.value.length
+  })).toBe(true)
+  await editor.fill(value)
+  await expect(editor).toHaveValue(value)
 }
 
 /** Create a session via the API and return its ID. */
