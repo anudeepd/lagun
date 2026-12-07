@@ -156,6 +156,23 @@ async fn update_data_types(
         .map_err(RowOpError::Other)
 }
 
+async fn run_row_statement(
+    state: &AppState,
+    lease: &mut Lease,
+    sql: &str,
+    display_sql: &mut String,
+) -> Result<i64, RowOpError> {
+    *display_sql = sql.to_string();
+    match run_statement(lease, sql, state.config.query_max_runtime).await {
+        Ok((affected, _)) => Ok(affected),
+        Err(ExecFailure::Timeout) => Err(RowOpError::Timeout(format!(
+            "Query exceeded the {}-second execution limit",
+            state.config.query_max_runtime.as_secs_f64()
+        ))),
+        Err(error) => Err(RowOpError::Other(error.to_string())),
+    }
+}
+
 async fn cell_update_inner(
     state: &Arc<AppState>,
     lease: &mut Lease,
@@ -187,15 +204,7 @@ async fn cell_update_inner(
         where_clause,
         if row_key.is_some() { "" } else { " LIMIT 1" }
     );
-    *display_sql = sql.clone();
-    match run_statement(lease, &sql, state.config.query_max_runtime).await {
-        Ok((affected, _)) => Ok(affected),
-        Err(ExecFailure::Timeout) => Err(RowOpError::Timeout(format!(
-            "Query exceeded the {}-second execution limit",
-            state.config.query_max_runtime.as_secs_f64()
-        ))),
-        Err(error) => Err(RowOpError::Other(error.to_string())),
-    }
+    run_row_statement(state, lease, &sql, display_sql).await
 }
 
 pub async fn row_update(
@@ -281,15 +290,7 @@ async fn row_update_inner(
         quote_ident(&table).map_err(|error| RowOpError::Other(error.to_string()))?,
         if row_key.is_some() { "" } else { " LIMIT 1" }
     );
-    *display_sql = sql.clone();
-    match run_statement(lease, &sql, state.config.query_max_runtime).await {
-        Ok((affected, _)) => Ok(affected),
-        Err(ExecFailure::Timeout) => Err(RowOpError::Timeout(format!(
-            "Query exceeded the {}-second execution limit",
-            state.config.query_max_runtime.as_secs_f64()
-        ))),
-        Err(error) => Err(RowOpError::Other(error.to_string())),
-    }
+    run_row_statement(state, lease, &sql, display_sql).await
 }
 
 pub async fn row_insert(
