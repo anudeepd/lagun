@@ -23,8 +23,8 @@ start() {
   if [[ ! -d "$DATA/mysql" ]]; then
     mkdir -p "$DATA" "$RUN"
     "$(command -v mariadb-install-db || command -v mysql_install_db)" \
-      --no-defaults --datadir="$DATA" --auth-root-authentication-method=normal \
-      --skip-test-db >/dev/null
+      --no-defaults --user="$(id -un)" --datadir="$DATA" \
+      --auth-root-authentication-method=normal --skip-test-db >/dev/null
   fi
   mkdir -p "$RUN"
   "$SERVER" --no-defaults --datadir="$DATA" --port="$PORT" \
