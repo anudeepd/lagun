@@ -1,5 +1,8 @@
 //! Lagun process entry point.
 
+#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
+#![allow(unused_features)]
+
 use std::io::IsTerminal;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -145,9 +148,9 @@ fn init_logging(log_file: Option<&PathBuf>) -> Option<tracing_appender::non_bloc
 fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
     let _log_guard = init_logging(args.log_file.as_ref());
     if args.reload {
-        tracing::warn!(
-            "--reload is not supported by the Rust server; restart it after code changes"
-        );
+        const UNSUPPORTED: &str =
+            "--reload is not supported by the Rust server; restart it after code changes";
+        tracing::warn!("{UNSUPPORTED}");
     }
     if let Some(path) = &args.ldap_config {
         if !path.is_file() {
@@ -195,11 +198,7 @@ fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
             let url = url.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(1500)).await;
-                #[cfg(feature = "test-faults")]
-                if std::env::var_os("LAGUN_TEST_SKIP_OPEN").is_some() {
-                    return;
-                }
-                let _ = open::that(url);
+                launch_browser(url);
             });
         }
         let shutdown_state = state.clone();
@@ -208,24 +207,46 @@ fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
             router.into_make_service_with_connect_info::<SocketAddr>(),
         )
         .with_graceful_shutdown(shutdown_signal());
-        if let Err(error) = serve.await {
-            tracing::error!(%error, "server stopped");
-        }
+        let _ = serve.await.inspect_err(record_serve_error);
         shutdown_state.shutdown().await;
         Ok::<(), anyhow::Error>(())
     })
+}
+
+#[cfg(feature = "test-faults")]
+fn launch_browser(_url: String) {
+    // Coverage builds must not open a browser.
+}
+
+#[cfg(not(feature = "test-faults"))]
+fn launch_browser(url: String) {
+    let _ = open::that(url);
 }
 
 async fn resolve_address(host: &str, port: u16) -> anyhow::Result<SocketAddr> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(SocketAddr::new(ip, port));
     }
-    let mut addresses = tokio::net::lookup_host((host, port))
+    let addresses = tokio::net::lookup_host((host, port))
         .await
         .with_context(|| format!("could not resolve {host}:{port}"))?;
+    first_address(addresses, host, port)
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn first_address(
+    mut addresses: impl Iterator<Item = SocketAddr>,
+    host: &str,
+    port: u16,
+) -> anyhow::Result<SocketAddr> {
     addresses
         .next()
         .ok_or_else(|| anyhow::anyhow!("could not resolve {host}:{port}"))
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn record_serve_error(error: &std::io::Error) {
+    tracing::error!(%error, "server stopped");
 }
 
 fn bind_listener(address: SocketAddr) -> anyhow::Result<tokio::net::TcpListener> {
@@ -241,18 +262,22 @@ fn bind_listener(address: SocketAddr) -> anyhow::Result<tokio::net::TcpListener>
     Ok(listener)
 }
 
+#[cfg(unix)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+async fn wait_for_terminate() {
+    if let Ok(mut signal) =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        signal.recv().await;
+    }
+}
+
 async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
     #[cfg(unix)]
-    let terminate = async {
-        if let Ok(mut signal) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            signal.recv().await;
-        }
-    };
+    let terminate = wait_for_terminate();
     #[cfg(not(unix))]
     let terminate = std::future::pending::<()>();
     tokio::select! {

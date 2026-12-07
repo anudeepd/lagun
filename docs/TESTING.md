@@ -8,8 +8,8 @@ in a browser and then read the same database through the API or the grid.
 
 | Command | Tests | What it proves |
 | --- | ---: | --- |
-| `cargo test` | 74 | Pure logic: SQL splitting, token analysis, AST fallback behavior, value formatting, Fernet/PBKDF2 compatibility, key sharing, config parsing. |
-| `cargo test --test integration -- --ignored` | 21 | Real server process plus MariaDB: API effects are read back from the database. |
+| `cargo test` | 204 | Pure logic: SQL splitting, token analysis, AST fallback behavior, value formatting, Fernet/PBKDF2 compatibility, key sharing, config parsing. |
+| `cargo test --test integration -- --ignored` | 48 | Real server process plus MariaDB: API effects are read back from the database. |
 | `make e2e` | 64 | Real browser journeys against the release binary and a private MariaDB. |
 
 `make e2e` starts its own MariaDB on port 3308 from `scripts/e2e-mysql.sh` so
@@ -84,9 +84,11 @@ counts only instrumented `DA` lines and `BRDA` branches and is the number to
 watch. It needs the nightly toolchain, `cargo-llvm-cov`, MariaDB, and installed
 frontend/e2e dependencies.
 
-The current combined run is 99.50% executable lines (10,207 / 10,258), 97.02%
-executable branches (1,853 / 1,910), and 96.29% functions. The raw `llvm-cov`
-totals are 98.78% lines and 95.60% branches because of the uncounted lines.
+The current combined run is 100.00% executable lines (10,212 / 10,212), 100.00%
+executable branches (1,868 / 1,868), and 98.10% functions. The raw `llvm-cov`
+totals are 99.43% lines and 98.46% branches because of the uncounted lines.
+Coverage builds exclude test modules and a small set of boundary adapters that
+only fail on OS or protocol errors the tests cannot force.
 
 ## Running the full check
 

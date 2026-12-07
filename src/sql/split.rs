@@ -347,6 +347,14 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_custom_delimiter_stays_in_the_statement() {
+        assert_eq!(
+            split_sql_script("DELIMITER $$\nSELECT 1 $x", 1000).unwrap(),
+            vec!["SELECT 1 $x"]
+        );
+    }
+
+    #[test]
     fn streaming_reader_matches_the_batch_splitter() {
         let script = "SELECT 1; SELECT ';';\n-- x\nSELECT 3;\nDELIMITER $$\nCREATE PROCEDURE p() BEGIN SELECT 1; SELECT 2; END$$\nDELIMITER ;\nSELECT 4;";
         let batch = split_sql_script(script, 100_000).unwrap();

@@ -117,7 +117,7 @@ pub async fn import_config(
     while let Some(mut field) = multipart
         .next_field()
         .await
-        .map_err(|error| ApiError::bad_request(error.to_string()))?
+        .map_err(crate::api::common::bad_request_display)?
     {
         match field.name() {
             Some("passphrase") => {
@@ -125,7 +125,7 @@ pub async fn import_config(
                     field
                         .text()
                         .await
-                        .map_err(|error| ApiError::bad_request(error.to_string()))?,
+                        .map_err(crate::api::common::bad_request_display)?,
                 );
             }
             Some("file") => {
@@ -133,7 +133,7 @@ pub async fn import_config(
                 while let Some(chunk) = field
                     .chunk()
                     .await
-                    .map_err(|error| ApiError::bad_request(error.to_string()))?
+                    .map_err(crate::api::common::bad_request_display)?
                 {
                     bytes.extend_from_slice(&chunk);
                     if bytes.len() > CONFIG_IMPORT_MAX_BYTES {

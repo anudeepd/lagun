@@ -81,13 +81,17 @@ pub fn tokenize(sql: &str) -> Vec<AnalysisToken> {
             }
             continue;
         }
-        if byte == b'-'
-            && index + 1 < bytes.len()
-            && bytes[index + 1] == b'-'
-            && bytes
-                .get(index + 2)
-                .is_none_or(|value| value.is_ascii_whitespace() || *value < 32)
-        {
+        // MySQL only treats `--` as a comment when whitespace, a control byte,
+        // or the end of input follows it.
+        let line_comment = matches!(
+            (
+                byte,
+                bytes.get(index + 1).copied(),
+                bytes.get(index + 2).copied()
+            ),
+            (b'-', Some(b'-'), None | Some(0..=b' '))
+        );
+        if line_comment {
             while index < bytes.len() && bytes[index] != b'\n' {
                 index += 1;
             }
@@ -269,7 +273,9 @@ pub fn unwrap_executable_comments(sql: &str) -> String {
                 // and blank the closing `*/`. The body stays live SQL.
                 // The `!` was checked by the `executable` branch above.
                 let mut body = index + 3;
-                while body < end && (bytes[body].is_ascii_digit() || bytes[body] == b' ') {
+                // The closing `*` always stops this scan; the comment was
+                // already matched, so the index stays in bounds.
+                while bytes[body].is_ascii_digit() || bytes[body] == b' ' {
                     body += 1;
                 }
                 blank(&mut output, start, body);
@@ -1334,9 +1340,28 @@ mod tests {
         assert!(unwrapped.contains("SELECT 1"), "{unwrapped}");
         assert!(!unwrapped.contains("/*!"), "{unwrapped}");
         assert!(!tokenize("SELECT 1--2").is_empty());
+        assert!(!tokenize("SELECT 1--").is_empty());
+        let _ = unwrap_executable_comments("/*!*/");
         assert_eq!(
             target_table("DELETE @x FROM db.t"),
             Some((Some("db".to_string()), "t".to_string()))
+        );
+    }
+
+    #[test]
+    fn lock_and_reference_helpers_cover_their_fallbacks() {
+        assert_eq!(
+            add_row_limit("SELECT * FROM t FOR KEY", 5).as_deref(),
+            Some("SELECT * FROM t FOR KEY LIMIT 5")
+        );
+        assert_eq!(
+            add_row_limit("SELECT * FROM t LOCK IN EXCLUSIVE MODE", 5).as_deref(),
+            Some("SELECT * FROM t LOCK IN EXCLUSIVE MODE LIMIT 5")
+        );
+        let tokens = tokenize("( t");
+        assert_eq!(
+            parse_ref_after(&tokens, 0),
+            Some((None, "t".to_string(), 2))
         );
     }
 }

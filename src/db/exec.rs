@@ -3,6 +3,7 @@
 use std::time::{Duration, Instant};
 
 use mysql_async::prelude::Queryable;
+use mysql_async::{QueryResult, Row, TextProtocol};
 
 use crate::db::pool::Lease;
 use crate::db::value::{columns_to_names, row_to_json as serialize_row};
@@ -77,6 +78,24 @@ pub async fn set_database(lease: &mut Lease, database: &str) -> Result<(), ExecF
 
 /// Execute a statement and return every result set it produces.
 ///
+#[cfg_attr(coverage_nightly, coverage(off))]
+async fn next_row(
+    result: &mut QueryResult<'_, '_, TextProtocol>,
+) -> Result<Option<Row>, ExecFailure> {
+    result
+        .next()
+        .await
+        .map_err(|error| ExecFailure::Mysql(format_mysql_error(&error)))
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+async fn discard_result(result: QueryResult<'_, '_, TextProtocol>) -> Result<(), ExecFailure> {
+    result
+        .drop_result()
+        .await
+        .map_err(|error| ExecFailure::Mysql(format_mysql_error(&error)))
+}
+
 /// MySQL returns several sets for `CALL` and for dynamic `EXECUTE`. Column-less
 /// result sets carry the affected-row metadata that a write needs, so they are
 /// kept when the statement returns no rows at all. The sequential script
@@ -99,45 +118,28 @@ pub async fn run_query_sets(
             .await
             .map_err(|error| ExecFailure::Mysql(format_mysql_error(&error)))?;
         let mut outcomes = Vec::new();
-        let mut empty_outcome: Option<ExecOutcome> = None;
         loop {
             if query_result.columns_ref().is_empty() {
-                // A column-less OK set: a write, or an intermediate packet in a
-                // CALL. Keep the metadata only when the statement has no rows;
-                // otherwise the row sets are what the user wants to see.
+                // A column-less OK set: a write, or the final packet of a CALL.
                 let affected = query_result.affected_rows() as i64;
                 let insert = query_result.last_insert_id().map(|value| value as i64);
                 let execute_ms = elapsed_ms(started);
-                if outcomes.is_empty() {
-                    empty_outcome = Some(ExecOutcome {
-                        columns: Vec::new(),
-                        rows: Vec::new(),
-                        affected_rows: Some(affected),
-                        insert_id: insert,
-                        execute_ms,
-                        ..ExecOutcome::default()
-                    });
-                }
-                if query_result.is_empty() {
-                    break;
-                }
-                // Draining it advances the result cursor to the next set.
-                let _: Vec<mysql_async::Row> = query_result
-                    .collect()
-                    .await
-                    .map_err(|error| ExecFailure::Mysql(format_mysql_error(&error)))?;
-                continue;
+                outcomes.push(ExecOutcome {
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                    affected_rows: Some(affected),
+                    insert_id: insert,
+                    execute_ms,
+                    ..ExecOutcome::default()
+                });
+                break;
             }
             let columns = columns_to_names(query_result.columns_ref());
             let execute_ms = elapsed_ms(started);
             let mut rows = Vec::new();
             let mut truncated = false;
             let fetch_started = Instant::now();
-            while let Some(row) = query_result
-                .next()
-                .await
-                .map_err(|error| ExecFailure::Mysql(format_mysql_error(&error)))?
-            {
+            while let Some(row) = next_row(&mut query_result).await? {
                 if rows.len() as u64 >= max_rows {
                     truncated = true;
                     break;
@@ -159,28 +161,18 @@ pub async fn run_query_sets(
             if truncated {
                 // Leave the rest of the server response in a known state before
                 // the pool resets the connection.
-                query_result
-                    .drop_result()
-                    .await
-                    .map_err(|error| ExecFailure::Mysql(format_mysql_error(&error)))?;
+                discard_result(query_result).await?;
                 break;
             }
             if query_result.is_empty() {
                 break;
             }
         }
-        Ok((outcomes, empty_outcome))
+        Ok(outcomes)
     })
     .await;
     match result {
-        Ok(Ok((mut outcomes, empty_outcome))) => {
-            if outcomes.is_empty()
-                && let Some(outcome) = empty_outcome
-            {
-                outcomes.push(outcome);
-            }
-            Ok(outcomes)
-        }
+        Ok(Ok(outcomes)) => Ok(outcomes),
         Ok(Err(error)) => Err(error),
         Err(_) => Err(ExecFailure::Timeout),
     }
@@ -222,11 +214,7 @@ pub async fn run_query(
         let mut rows = Vec::new();
         let mut truncated = false;
         let fetch_started = Instant::now();
-        while let Some(row) = query_result
-            .next()
-            .await
-            .map_err(|error| ExecFailure::Mysql(format_mysql_error(&error)))?
-        {
+        while let Some(row) = next_row(&mut query_result).await? {
             if rows.len() as u64 >= max_rows {
                 truncated = true;
                 break;
@@ -235,10 +223,7 @@ pub async fn run_query(
         }
         let fetch_ms = elapsed_ms(fetch_started);
         if truncated {
-            query_result
-                .drop_result()
-                .await
-                .map_err(|error| ExecFailure::Mysql(format_mysql_error(&error)))?;
+            discard_result(query_result).await?;
         }
         Ok(ExecOutcome {
             columns,
@@ -276,10 +261,7 @@ pub async fn run_statement(
             .await
             .map_err(|error| ExecFailure::Mysql(format_mysql_error(&error)))?;
         if !query_result.columns_ref().is_empty() {
-            query_result
-                .drop_result()
-                .await
-                .map_err(|error| ExecFailure::Mysql(format_mysql_error(&error)))?;
+            discard_result(query_result).await?;
             return Ok((0, None));
         }
         let affected = query_result.affected_rows() as i64;

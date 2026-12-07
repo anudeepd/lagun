@@ -2157,6 +2157,8 @@ async fn row_write_database_faults_are_reported() {
         ("mysql:SELECT", "cell"),
         ("timeout:SELECT", "cell"),
         ("timeout:SELECT", "row"),
+        ("mysql:information_schema.COLUMNS", "cell"),
+        ("mysql:information_schema.COLUMNS", "row"),
     ];
     for (fault, kind) in cases {
         let server = TestServer::start_with(None, &[], None, &[("LAGUN_TEST_FAULT", fault)]).await;
@@ -2475,6 +2477,8 @@ async fn script_execution_faults_are_reported() {
         ("mysql:COMMIT", "SCRIPT_EXECUTION_FAILED", true),
         ("timeout:INSERT INTO", "MAX_RUNTIME_EXCEEDED", false),
         ("cancelled:INSERT INTO", "SCRIPT_EXECUTION_FAILED", false),
+        ("lock wait timeout:INSERT INTO", "LOCK_WAIT_TIMEOUT", false),
+        ("1205:INSERT INTO", "LOCK_WAIT_TIMEOUT", false),
     ];
     for (index, (fault, code, rolled_back)) in cases.into_iter().enumerate() {
         let server = TestServer::start_with(None, &[], None, &[("LAGUN_TEST_FAULT", fault)]).await;
@@ -2646,6 +2650,29 @@ async fn a_session_that_vanishes_after_insert_reports_an_error() {
     assert_eq!(response.status(), 500);
 }
 
+#[cfg(feature = "test-faults")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires MariaDB on 127.0.0.1:3307"]
+async fn a_session_that_vanishes_during_update_reports_not_found() {
+    require_mysql();
+    let server = TestServer::start_with(
+        None,
+        &[],
+        None,
+        &[("LAGUN_TEST_SESSION_VANISHES_ON_UPDATE", "1")],
+    )
+    .await;
+    let session = server.create_session("dev").await;
+    let response = server
+        .client()
+        .put(format!("{}/api/v1/sessions/{session}", server.base))
+        .json(&json!({"name": "renamed"}))
+        .send()
+        .await
+        .expect("vanishing update");
+    assert_eq!(response.status().as_u16(), 404);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires MariaDB on 127.0.0.1:3307"]
 async fn session_validation_missing_records_and_probe_errors_are_reported() {
@@ -2723,6 +2750,48 @@ async fn session_validation_missing_records_and_probe_errors_are_reported() {
         .await
         .expect("create json");
     let id = created["id"].as_str().expect("id");
+
+    let missing_query = client
+        .post(format!("{sessions}/missing/query"))
+        .json(&json!({"sql": "SELECT 1"}))
+        .send()
+        .await
+        .expect("missing query");
+    assert_eq!(missing_query.status().as_u16(), 404);
+
+    // A session without a default database exercises the no-USE query path.
+    let plain = client
+        .post(&sessions)
+        .json(&json!({
+            "name": format!("plain-{}", uuid::Uuid::new_v4()),
+            "host": MYSQL_HOST,
+            "port": MYSQL_PORT,
+            "username": MYSQL_USER,
+            "password": MYSQL_PASSWORD
+        }))
+        .send()
+        .await
+        .expect("create plain session")
+        .json::<Value>()
+        .await
+        .expect("plain session json");
+    let plain_id = plain["id"].as_str().expect("plain id");
+    let plain_query = client
+        .post(format!("{sessions}/{plain_id}/query"))
+        .json(&json!({"sql": "SELECT 1"}))
+        .send()
+        .await
+        .expect("plain query")
+        .json::<Value>()
+        .await
+        .expect("plain query json");
+    assert!(plain_query["error"].is_null(), "{plain_query}");
+    client
+        .delete(format!("{sessions}/{plain_id}"))
+        .send()
+        .await
+        .expect("delete plain session");
+
     for body in [
         json!({"name": ""}),
         json!({"name": "x".repeat(101)}),
@@ -3681,6 +3750,18 @@ async fn concurrent_first_use_of_a_session_shares_one_pool() {
 #[cfg(feature = "test-faults")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires MariaDB on 127.0.0.1:3307"]
+async fn a_single_unhealthy_check_is_retried() {
+    require_mysql();
+    let server =
+        TestServer::start_with(None, &[], None, &[("LAGUN_TEST_UNHEALTHY_ONCE", "1")]).await;
+    let session = server.create_session("dev").await;
+    let result = server.query(&session, "SELECT 1").await;
+    assert!(result["error"].is_null(), "{result}");
+}
+
+#[cfg(feature = "test-faults")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires MariaDB on 127.0.0.1:3307"]
 async fn failed_kill_is_reported() {
     require_mysql();
     let server = TestServer::start_with(None, &[], None, &[("LAGUN_TEST_BAD_KILL", "1")]).await;
@@ -4572,13 +4653,9 @@ async fn import_statement_metadata_and_commit_faults_are_reported() {
             &format!("CREATE TABLE `{database}`.items (id INT PRIMARY KEY, name VARCHAR(20))"),
         )
         .await;
-    for (index, fault) in [
-        "mysql:information_schema.COLUMNS",
-        "cancelled:INSERT INTO",
-        "mysql:COMMIT",
-    ]
-    .into_iter()
-    .enumerate()
+    for (index, fault) in ["cancelled:INSERT INTO", "mysql:COMMIT"]
+        .into_iter()
+        .enumerate()
     {
         let server = TestServer::start_with(None, &[], None, &[("LAGUN_TEST_FAULT", fault)]).await;
         let session = server.create_session(&database).await;
@@ -4587,7 +4664,7 @@ async fn import_statement_metadata_and_commit_faults_are_reported() {
             &session,
             "",
             Some(json!({"database": database, "table": "items", "format": "csv"})),
-            Some(format!("id,name\n{}\n", index + 1).into_bytes()),
+            Some(format!("id,name\n{},item\n", index + 1).into_bytes()),
         )
         .await;
         assert!(
@@ -4672,6 +4749,148 @@ async fn import_deadline_between_batches_is_reported() {
             .is_some_and(|error| error.contains("limit")),
         "{body}"
     );
+}
+
+#[cfg(feature = "test-faults")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires MariaDB on 127.0.0.1:3307"]
+async fn import_fault_hooks_and_scope_tokens_cover_edges() {
+    require_mysql();
+    let database = database_name("lagun_import_hooks");
+    let admin = TestServer::start(None, &[]).await;
+    let admin_session = admin.create_session("dev").await;
+    admin
+        .execute(&admin_session, &format!("CREATE DATABASE `{database}`"))
+        .await;
+    admin
+        .execute(
+            &admin_session,
+            &format!("CREATE TABLE `{database}`.items (id INT PRIMARY KEY, name VARCHAR(20))"),
+        )
+        .await;
+    admin
+        .execute(
+            &admin_session,
+            &format!("INSERT INTO `{database}`.items VALUES (1, 'one')"),
+        )
+        .await;
+
+    // A malformed loop delay is ignored and the import still succeeds.
+    let server = TestServer::start_with(
+        None,
+        &[],
+        None,
+        &[("LAGUN_TEST_IMPORT_LOOP_DELAY_MS", "not-a-number")],
+    )
+    .await;
+    let session = server.create_session(&database).await;
+    let (status, body) = import_request(
+        &server,
+        &session,
+        "",
+        Some(json!({"database": database, "table": "items", "format": "csv"})),
+        Some(
+            b"id,name
+2,two
+"
+            .to_vec(),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+
+    // A failing SHOW WARNINGS query is ignored, not fatal.
+    let server = TestServer::start_with(
+        None,
+        &[],
+        None,
+        &[("LAGUN_TEST_FAULT", "mysql:SHOW WARNINGS")],
+    )
+    .await;
+    let session = server.create_session(&database).await;
+    let (status, body) = import_request(
+        &server,
+        &session,
+        "",
+        Some(json!({
+            "database": database, "table": "items", "format": "csv",
+            "strategy": "insert_ignore", "batch_size": 1
+        })),
+        Some(
+            b"id,name
+1,dupe
+1,dupe
+"
+            .to_vec(),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+
+    // A staged file that vanished before opening reports an internal error.
+    let server =
+        TestServer::start_with(None, &[], None, &[("LAGUN_TEST_UNREADABLE_STAGE", "1")]).await;
+    let session = server.create_session(&database).await;
+    let (status, _) = import_request(
+        &server,
+        &session,
+        "",
+        Some(json!({"database": database, "table": "items", "format": "csv"})),
+        Some(
+            b"id,name
+3,three
+"
+            .to_vec(),
+        ),
+    )
+    .await;
+    assert_eq!(status, 500);
+
+    // Scoped dump imports exercise quoted USE names and tuple targets.
+    let server = TestServer::start(None, &[]).await;
+    let created: Value = server
+        .client()
+        .post(format!("{}/api/v1/sessions", server.base))
+        .json(&json!({
+            "name": format!("import-scope-{}", uuid::Uuid::new_v4()),
+            "host": MYSQL_HOST,
+            "port": MYSQL_PORT,
+            "username": MYSQL_USER,
+            "password": MYSQL_PASSWORD,
+            "default_db": database.clone(),
+            "selected_databases": [database.clone()]
+        }))
+        .send()
+        .await
+        .expect("scoped import session")
+        .json()
+        .await
+        .expect("scoped import session json");
+    let session = created["id"].as_str().expect("scoped import id");
+    for statement in [
+        "USE 'app'",
+        "'x'",
+        "DELETE FROM (t)",
+        "DELETE FROM t1, t2",
+        "DELETE FROM , t",
+    ] {
+        let (status, body) = import_request(
+            &server,
+            session,
+            "",
+            Some(json!({"database": database, "format": "mysql_dump"})),
+            Some(format!("{statement}\n").into_bytes()),
+        )
+        .await;
+        assert_eq!(status, 200, "{statement}: {body}");
+        assert_eq!(body["ok"], false, "{statement}: {body}");
+    }
+
+    admin
+        .execute(&admin_session, &format!("DROP DATABASE `{database}`"))
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5869,6 +6088,42 @@ async fn managed_session_edits_are_locked_and_corrupt_passwords_report_errors() 
         .expect("inside scope");
     assert_eq!(response.status().as_u16(), 200);
 
+    // An empty update keeps the managed selection and is allowed.
+    let response = client
+        .put(format!("{}/api/v1/sessions/{session}", server.base))
+        .header("x-forwarded-user", "alice")
+        .json(&json!({}))
+        .send()
+        .await
+        .expect("empty managed update");
+    assert_eq!(response.status().as_u16(), 200);
+
+    // A user-owned (non-managed) session still deletes instead of hiding.
+    let owned: Value = client
+        .post(format!("{}/api/v1/sessions", server.base))
+        .header("x-forwarded-user", "alice")
+        .json(&json!({
+            "name": format!("owned-{}", uuid::Uuid::new_v4()),
+            "host": MYSQL_HOST,
+            "port": MYSQL_PORT,
+            "username": MYSQL_USER,
+            "password": MYSQL_PASSWORD
+        }))
+        .send()
+        .await
+        .expect("owned session")
+        .json()
+        .await
+        .expect("owned session json");
+    let owned_id = owned["id"].as_str().expect("owned id");
+    let response = client
+        .delete(format!("{}/api/v1/sessions/{owned_id}", server.base))
+        .header("x-forwarded-user", "alice")
+        .send()
+        .await
+        .expect("delete owned session");
+    assert_eq!(response.status().as_u16(), 204);
+
     let validate_url = format!(
         "{}/api/v1/sessions/{session}/query/script/validate",
         server.base
@@ -6069,6 +6324,184 @@ async fn analyze_size_limit_skips_without_force() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires MariaDB on 127.0.0.1:3307"]
+async fn analyzer_edges_are_covered_through_queries() {
+    require_mysql();
+    let server = TestServer::start(None, &[]).await;
+    let session = server.create_session("dev").await;
+    for sql in [
+        "SELECT 1-2",
+        "SELECT 1--2",
+        "SELECT 1--",
+        "SELECT 1 -- trailing comment",
+        "SELECT 1 /*!*/",
+    ] {
+        let result = server.query(&session, sql).await;
+        assert!(result["error"].is_null(), "{sql}: {result}");
+    }
+    // Direct calls reach the EOF and malformed-comment edges that the HTTP
+    // layer normalizes before tokenizing.
+    for sql in [
+        "SELECT 1-",
+        "SELECT 1--",
+        "SELECT 1-2",
+        "SELECT 1--2",
+        "SELECT 1 /*!*/",
+        "SELECT 1 /*!50000*/",
+        "SELECT 1 /*!50000 */",
+    ] {
+        assert!(!lagun::sql::tokenize(sql).is_empty(), "{sql}");
+        let _ = lagun::sql::unwrap_executable_comments(sql);
+    }
+}
+
+#[cfg(feature = "test-faults")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires MariaDB on 127.0.0.1:3307"]
+async fn malformed_query_delay_is_ignored() {
+    require_mysql();
+    let server = TestServer::start_with(
+        None,
+        &[],
+        None,
+        &[("LAGUN_TEST_QUERY_ACQUIRE_DELAY_MS", "not-a-number")],
+    )
+    .await;
+    let session = server.create_session("dev").await;
+    let result = server.query(&session, "SELECT 1").await;
+    assert!(result["error"].is_null(), "{result}");
+}
+
+#[cfg(feature = "test-faults")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires MariaDB on 127.0.0.1:3307"]
+async fn malformed_analyze_limit_is_ignored() {
+    require_mysql();
+    let server = TestServer::start_with(
+        None,
+        &[],
+        None,
+        &[("LAGUN_TEST_ANALYZE_SIZE_LIMIT", "not-a-number")],
+    )
+    .await;
+    let database = database_name("lagun_analyze_env");
+    let session = server.create_session("dev").await;
+    server
+        .execute(&session, &format!("CREATE DATABASE `{database}`"))
+        .await;
+    server
+        .execute(
+            &session,
+            &format!("CREATE TABLE `{database}`.items (id INT PRIMARY KEY)"),
+        )
+        .await;
+    let url = format!(
+        "{}/api/v1/sessions/{session}/databases/{database}/tables/items/analyze",
+        server.base
+    );
+    let analyzed = server
+        .client()
+        .post(&url)
+        .send()
+        .await
+        .expect("analyze with malformed limit")
+        .json::<Value>()
+        .await
+        .expect("analyze json");
+    assert_eq!(analyzed["analyzed"], true, "{analyzed}");
+    server
+        .execute(&session, &format!("DROP DATABASE `{database}`"))
+        .await;
+}
+
+#[cfg(feature = "test-faults")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires MariaDB on 127.0.0.1:3307"]
+async fn primary_key_fallback_handles_textual_drop_errors() {
+    require_mysql();
+    let server = TestServer::start_with(
+        None,
+        &[],
+        None,
+        &[("LAGUN_TEST_FAULT", "can't drop 'primary':DROP PRIMARY KEY")],
+    )
+    .await;
+    let database = database_name("lagun_pk_fallback");
+    let session = server.create_session("dev").await;
+    server
+        .execute(&session, &format!("CREATE DATABASE `{database}`"))
+        .await;
+    server
+        .execute(
+            &session,
+            &format!("CREATE TABLE `{database}`.items (name VARCHAR(20))"),
+        )
+        .await;
+    let response = server
+        .client()
+        .post(format!(
+            "{}/api/v1/sessions/{session}/databases/{database}/tables/items/primary-key",
+            server.base
+        ))
+        .json(&json!({"columns": ["name"]}))
+        .send()
+        .await
+        .expect("fallback primary key")
+        .json::<Value>()
+        .await
+        .expect("fallback primary key json");
+    assert_eq!(response["ok"], true, "{response}");
+    server
+        .execute(&session, &format!("DROP DATABASE `{database}`"))
+        .await;
+}
+
+#[cfg(feature = "test-faults")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires MariaDB on 127.0.0.1:3307"]
+async fn script_env_overrides_are_ignored() {
+    require_mysql();
+    let server = TestServer::start_with(
+        None,
+        &[],
+        None,
+        &[
+            ("LAGUN_TEST_SCRIPT_BEGIN_DELAY_MS", "not-a-number"),
+            ("LAGUN_TEST_SCRIPT_LOOP_DELAY_MS", "not-a-number"),
+            ("LAGUN_DB_POOL_MAX_SIZE", "1"),
+            ("LAGUN_DB_GLOBAL_CONNECTION_LIMIT", "1"),
+        ],
+    )
+    .await;
+    let database = database_name("lagun_open_tx");
+    let session = server.create_session("dev").await;
+    server
+        .execute(&session, &format!("CREATE DATABASE `{database}`"))
+        .await;
+    server
+        .execute(
+            &session,
+            &format!("CREATE TABLE `{database}`.items (id INT PRIMARY KEY)"),
+        )
+        .await;
+    let (status, body) = script_json(
+        &server,
+        &session,
+        "",
+        json!({
+            "execution_id": "slow-env",
+            "sql": format!("INSERT INTO `{database}`.items (id) VALUES (1)")
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    server
+        .execute(&session, &format!("DROP DATABASE `{database}`"))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires MariaDB on 127.0.0.1:3307"]
 async fn table_ddl_defaults_renames_and_analyze_throttling_work() {
     require_mysql();
     let server = TestServer::start(None, &[]).await;
@@ -6140,6 +6573,20 @@ async fn table_ddl_defaults_renames_and_analyze_throttling_work() {
         .await
         .expect("bad add column");
     assert_eq!(response.status().as_u16(), 400);
+    let response = client
+        .post(format!("{table}/columns"))
+        .json(&json!({"name": "required", "type": "INT", "nullable": false}))
+        .send()
+        .await
+        .expect("required add column");
+    assert_eq!(response.status().as_u16(), 201);
+    let required: Value = response.json().await.expect("required add column json");
+    assert!(
+        required["sql"]
+            .as_str()
+            .is_some_and(|sql| sql.contains("NOT NULL")),
+        "{required}"
+    );
 
     let response = client
         .put(format!("{table}/columns/name"))
@@ -6296,7 +6743,9 @@ async fn table_ddl_defaults_renames_and_analyze_throttling_work() {
     server
         .execute(
             &session,
-            &format!("INSERT INTO `{database}`.things (id, title) VALUES (1, 'a'), (2, 'b')"),
+            &format!(
+                "INSERT INTO `{database}`.things (id, title, required) VALUES (1, 'a', 0), (2, 'b', 0)"
+            ),
         )
         .await;
     let analyzed: Value = client
@@ -6581,7 +7030,6 @@ async fn cli_reload_log_file_and_open_hooks_work() {
         .env("HOME", &home)
         .env("LAGUN_DB", directory.path().join("lagun.db"))
         .env("LAGUN_DISABLE_KEYRING", "1")
-        .env("LAGUN_TEST_SKIP_OPEN", "1")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -7734,6 +8182,40 @@ async fn import_csv_edge_cases_and_warnings_are_reported() {
         .await;
     assert_eq!(rows["rows"], json!([["a,b", "c'd'"]]));
 
+    // Empty and quote-matching escape characters take the fallback paths.
+    for (quotechar, escapechar) in [("\"", ""), ("'", "'")] {
+        let response = server
+            .client()
+            .post(format!(
+                "{}/api/v1/sessions/{session}/import/preview",
+                server.base
+            ))
+            .multipart(
+                reqwest::multipart::Form::new()
+                    .text(
+                        "config",
+                        json!({
+                            "database": database, "table": "quoted", "format": "csv",
+                            "quotechar": quotechar, "escapechar": escapechar
+                        })
+                        .to_string(),
+                    )
+                    .part(
+                        "file",
+                        reqwest::multipart::Part::bytes(b"a,b\nc,d\n".to_vec())
+                            .file_name("rows.csv"),
+                    ),
+            )
+            .send()
+            .await
+            .expect("escape fallback preview");
+        assert_eq!(
+            response.status().as_u16(),
+            200,
+            "{quotechar:?} {escapechar:?}"
+        );
+    }
+
     // Header identifiers with NUL bytes cannot be quoted.
     let (status, body) = import_request(
         &server,
@@ -8260,6 +8742,17 @@ async fn export_failures_large_streams_and_busy_slots_are_handled() {
     assert_eq!(response.status().as_u16(), 200);
     let text = response.text().await.expect("failed export body");
     assert!(text.contains("Lagun export FAILED"), "{text}");
+
+    // A CSV export failure ends the stream without a text marker.
+    let response = client
+        .post(&url)
+        .json(&json!({"database": database, "table": "nopk", "format": "csv"}))
+        .send()
+        .await
+        .expect("failed csv export");
+    assert_eq!(response.status().as_u16(), 200);
+    let text = response.text().await.expect("failed csv export body");
+    assert!(!text.contains("Lagun export FAILED"), "{text}");
 
     // A corrupt stored password fails pool creation and emits the marker.
     let broken = server.create_session(&database).await;

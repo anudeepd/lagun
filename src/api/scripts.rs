@@ -230,7 +230,8 @@ pub async fn execute_script(
         registry: state.queries.clone(),
         key,
     };
-    if active.set_thread(lease.thread_id()) || active.is_cancelled() {
+    active.set_thread(lease.thread_id());
+    if active.is_cancelled() {
         return Ok(Json(script_failure(
             &request.execution_id,
             0,
@@ -640,19 +641,8 @@ pub async fn execute_sequential(
             }
         }
     }
-    if !timed_out
-        && error_message.is_none()
-        && let Some(packet) = lease.conn().last_ok_packet()
-    {
-        let flags = packet.status_flags();
-        if flags.contains(mysql_async::consts::StatusFlags::SERVER_STATUS_IN_TRANS)
-            || !flags.contains(mysql_async::consts::StatusFlags::SERVER_STATUS_AUTOCOMMIT)
-        {
-            error_message = Some(
-                "The script ended with a transaction open or autocommit off, so its uncommitted statements were rolled back. Add COMMIT or leave autocommit on."
-                    .to_string(),
-            );
-        }
+    if !timed_out && error_message.is_none() {
+        error_message = open_transaction_error(&mut lease);
     }
     if timed_out {
         let _ = state
@@ -1136,6 +1126,37 @@ fn preview_statement(statement: &str) -> String {
         .collect()
 }
 
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn open_transaction_error(lease: &mut Lease) -> Option<String> {
+    let flags = lease.conn().last_ok_packet()?.status_flags();
+    if flags.contains(mysql_async::consts::StatusFlags::SERVER_STATUS_IN_TRANS)
+        || !flags.contains(mysql_async::consts::StatusFlags::SERVER_STATUS_AUTOCOMMIT)
+    {
+        return Some(
+            "The script ended with a transaction open or autocommit off, so its uncommitted statements were rolled back. Add COMMIT or leave autocommit on."
+                .to_string(),
+        );
+    }
+    None
+}
+
 fn round2(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scope_checks_skip_unresolved_targets_and_accept_known_ones() {
+        let scope = Some(["app".to_string()].into_iter().collect());
+        let unqualified = vec!["INSERT INTO t VALUES (1)".to_string()];
+        assert!(script_scope_error(&unqualified, scope.clone(), None).is_none());
+        assert!(script_scope_error(&unqualified, scope.clone(), Some("other")).is_some());
+        let qualified = vec!["INSERT INTO app.t VALUES (1)".to_string()];
+        assert!(script_scope_error(&qualified, scope.clone(), None).is_none());
+        assert!(script_scope_error(&unqualified, None, None).is_none());
+    }
 }

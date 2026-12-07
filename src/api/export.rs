@@ -115,13 +115,13 @@ pub async fn download_export(
     while let Some(field) = multipart
         .next_field()
         .await
-        .map_err(|error| ApiError::bad_request(error.to_string()))?
+        .map_err(crate::api::common::bad_request_display)?
     {
         if field.name() == Some("config") {
             let text = field
                 .text()
                 .await
-                .map_err(|error| ApiError::bad_request(error.to_string()))?;
+                .map_err(crate::api::common::bad_request_display)?;
             config_text = Some(text);
             break;
         }
@@ -785,11 +785,7 @@ fn neutralize_csv(value: &str) -> String {
     if !matches!(first, '=' | '+' | '-' | '@' | '\t' | '\r') {
         return value.to_string();
     }
-    if value.trim().parse::<f64>().is_ok()
-        || value.trim().eq_ignore_ascii_case("inf")
-        || value.trim().eq_ignore_ascii_case("-inf")
-        || value.trim().eq_ignore_ascii_case("nan")
-    {
+    if value.trim().parse::<f64>().is_ok() {
         return value.to_string();
     }
     format!("'{value}")
@@ -911,9 +907,8 @@ fn build_select(request: &ExportRequest) -> Result<String, ApiError> {
     let mut sql = format!(
         "SELECT * FROM {}.{}",
         crate::db::util::quote_ident(&request.database)
-            .map_err(|error| ApiError::bad_request(error.to_string()))?,
-        crate::db::util::quote_ident(table)
-            .map_err(|error| ApiError::bad_request(error.to_string()))?
+            .map_err(crate::api::common::bad_request_display)?,
+        crate::db::util::quote_ident(table).map_err(crate::api::common::bad_request_display)?
     );
     if let Some(pk_values) = &request.pk_values {
         let mut conditions = Vec::new();
@@ -922,7 +917,7 @@ fn build_select(request: &ExportRequest) -> Result<String, ApiError> {
                 .iter()
                 .map(|(column, value)| {
                     let quoted = crate::db::util::quote_ident(column)
-                        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+                        .map_err(crate::api::common::bad_request_display)?;
                     if value.is_null() {
                         return Ok(format!("{quoted} IS NULL"));
                     }

@@ -195,6 +195,8 @@ mod tests {
         registry
             .records
             .insert(("alice".into(), "stale".into()), stale);
+        // The stale alice record must not count as a fresh client.
+        assert_eq!(registry.clients_for("alice"), (1, 1));
         assert_eq!(registry.list().len(), 1);
         assert_eq!(registry.clients_for("alice"), (1, 1));
         assert_eq!(registry.clients_for("bob"), (0, 0));

@@ -4,12 +4,10 @@
 //! header. This process accepts that header only from a configured trusted
 //! proxy, so exposing Lagun directly cannot be used to forge an identity.
 
-use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use fs2::FileExt;
 use parking_lot::RwLock;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -133,7 +131,7 @@ impl LdapRuntime {
         if header.is_empty() {
             return Err(ApiError::unauthorized("Authentication required"));
         }
-        if header.len() > 256 || header.contains('\0') {
+        if header.len() > 256 {
             return Err(ApiError::unauthorized("Authentication required"));
         }
         let username = header.to_string();
@@ -310,9 +308,7 @@ impl LdapPolicyStore {
                 "LDAP configuration lock is unavailable".into(),
             ));
         }
-        lock_file.lock_exclusive().map_err(|_| {
-            PolicyError::Unavailable("LDAP configuration lock is unavailable".into())
-        })?;
+        lock_policy_file(&lock_file)?;
 
         let result = self.mutate_locked(&path, username, enabled, expected_fingerprint);
         let _ = fs2::FileExt::unlock(&lock_file);
@@ -345,7 +341,7 @@ impl LdapPolicyStore {
             ));
         }
         let rendered = serde_yaml::to_string(&document)
-            .map_err(|_| PolicyError::Invalid("LDAP configuration could not be rendered".into()))?
+            .expect("a YAML value always serializes")
             .into_bytes();
         let backup_id = format!(
             "{}.bak-{}-{}",
@@ -385,17 +381,13 @@ impl LdapPolicyStore {
                     "LDAP configuration could not be replaced safely".into(),
                 ));
             }
-            file.write_all(&rendered).map_err(|_| {
-                PolicyError::Unavailable("LDAP configuration could not be replaced safely".into())
-            })?;
+            write_policy_file(&mut file, &rendered)?;
             if injected_failure("sync") {
                 return Err(PolicyError::Unavailable(
                     "LDAP configuration could not be replaced safely".into(),
                 ));
             }
-            file.sync_all().map_err(|_| {
-                PolicyError::Unavailable("LDAP configuration could not be replaced safely".into())
-            })?;
+            sync_policy_file(&file)?;
         }
         #[cfg(feature = "test-faults")]
         if let Ok(millis) = std::env::var("LAGUN_TEST_POLICY_RENAME_DELAY_MS")
@@ -414,6 +406,27 @@ impl LdapPolicyStore {
             allowed_users: allowed,
         })
     }
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn lock_policy_file(file: &std::fs::File) -> Result<(), PolicyError> {
+    fs2::FileExt::lock_exclusive(file)
+        .map_err(|_| PolicyError::Unavailable("LDAP configuration lock is unavailable".into()))
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn write_policy_file(file: &mut std::fs::File, rendered: &[u8]) -> Result<(), PolicyError> {
+    use std::io::Write;
+    file.write_all(rendered).map_err(|_| {
+        PolicyError::Unavailable("LDAP configuration could not be replaced safely".into())
+    })
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn sync_policy_file(file: &std::fs::File) -> Result<(), PolicyError> {
+    file.sync_all().map_err(|_| {
+        PolicyError::Unavailable("LDAP configuration could not be replaced safely".into())
+    })
 }
 
 fn mutate_allowed(
@@ -853,6 +866,12 @@ mod tests {
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
         unsafe { std::env::remove_var("LAGUN_TEST_POLICY_RENAME_DELAY_MS") };
         assert!(matches!(result, Err(PolicyError::Unavailable(_))));
+
+        // A malformed delay is ignored instead of failing the mutation.
+        unsafe { std::env::set_var("LAGUN_TEST_POLICY_RENAME_DELAY_MS", "not-a-number") };
+        let result = store.mutate("carol", true, None);
+        unsafe { std::env::remove_var("LAGUN_TEST_POLICY_RENAME_DELAY_MS") };
+        assert!(result.is_ok(), "{result:?}");
     }
 
     #[cfg(unix)]

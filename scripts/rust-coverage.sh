@@ -51,7 +51,6 @@ rm -f "$TARGET"/e2e-*.profraw
 LLVM_PROFILE_FILE="$TARGET/e2e-%p.profraw" \
   LAGUN_DB=e2e/.lagun-e2e.db \
   LAGUN_DISABLE_KEYRING=1 \
-  LAGUN_TEST_SKIP_OPEN=1 \
   "$SERVER_BIN" serve --port 8080 --open --reload \
   >"$TARGET/e2e-server.log" 2>&1 &
 SERVER_PID=$!

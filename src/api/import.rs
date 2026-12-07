@@ -89,23 +89,23 @@ async fn stage_upload(
     while let Some(mut field) = multipart
         .next_field()
         .await
-        .map_err(|error| ApiError::bad_request(error.to_string()))?
+        .map_err(crate::api::common::bad_request_display)?
     {
         match field.name() {
             Some("config") => {
                 let text = field
                     .text()
                     .await
-                    .map_err(|error| ApiError::bad_request(error.to_string()))?;
+                    .map_err(crate::api::common::bad_request_display)?;
                 config_text = Some(text);
             }
             Some("file") => {
                 let mut file =
-                    NamedTempFile::new().map_err(|error| ApiError::internal(error.to_string()))?;
+                    NamedTempFile::new().map_err(crate::api::common::internal_display)?;
                 while let Some(chunk) = field
                     .chunk()
                     .await
-                    .map_err(|error| ApiError::bad_request(error.to_string()))?
+                    .map_err(crate::api::common::bad_request_display)?
                 {
                     total += chunk.len() as u64;
                     if total > max_bytes {
@@ -114,7 +114,7 @@ async fn stage_upload(
                         )));
                     }
                     file.write_all(&chunk)
-                        .map_err(|error| ApiError::internal(error.to_string()))?;
+                        .map_err(crate::api::common::internal_display)?;
                 }
                 staged = Some(file);
             }
@@ -220,8 +220,11 @@ fn open_text_reader(
     staged: &NamedTempFile,
     encoding: &str,
 ) -> Result<Box<dyn Read + Send>, ApiError> {
-    let file = std::fs::File::open(staged.path())
-        .map_err(|error| ApiError::internal(error.to_string()))?;
+    #[cfg(feature = "test-faults")]
+    if std::env::var_os("LAGUN_TEST_UNREADABLE_STAGE").is_some() {
+        let _ = std::fs::remove_file(staged.path());
+    }
+    let file = std::fs::File::open(staged.path()).map_err(crate::api::common::internal_display)?;
     let encoding = Encoding::for_label(encoding.as_bytes())
         .ok_or_else(|| ApiError::bad_request(format!("Unknown encoding '{encoding}'")))?;
     let decoder = DecodeReaderBytesBuilder::new()
@@ -609,14 +612,14 @@ async fn collect_warnings(state: &Arc<AppState>, lease: &mut Lease, warnings: &m
     .await
     {
         for row in outcome.rows {
-            if warnings.len() < 100 {
-                let level = row.first().and_then(Value::as_str).unwrap_or_default();
-                let code = row.get(1).and_then(Value::as_i64).unwrap_or(0);
-                let message = row.get(2).and_then(Value::as_str).unwrap_or_default();
-                warnings.push(format!("{level} {code}: {message}"));
-            } else if warnings.len() == 100 {
+            if warnings.len() >= 100 {
                 warnings.push("Additional MySQL warnings omitted.".to_string());
+                break;
             }
+            let level = row.first().and_then(Value::as_str).unwrap_or_default();
+            let code = row.get(1).and_then(Value::as_i64).unwrap_or(0);
+            let message = row.get(2).and_then(Value::as_str).unwrap_or_default();
+            warnings.push(format!("{level} {code}: {message}"));
         }
     }
 }
@@ -1081,6 +1084,7 @@ mod tests {
         let error =
             check_dump_scope("SELECT * FROM other.t", &mut current, Some(&scope)).expect("select");
         assert!(error.contains("other"), "{error}");
+        assert!(check_dump_scope("SELECT * FROM app.t", &mut current, Some(&scope)).is_none());
         assert!(
             check_dump_scope(
                 "SELECT * FROM information_schema.tables",

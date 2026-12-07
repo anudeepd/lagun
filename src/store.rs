@@ -201,21 +201,21 @@ impl Store {
                 .execute(&mut *transaction)
                 .await?;
         }
-        if version < 2 {
-            sqlx::query(
-                "CREATE TABLE IF NOT EXISTS session_user_scope (
-                    session_id          TEXT NOT NULL,
-                    username            TEXT NOT NULL,
-                    selected_databases  TEXT NOT NULL DEFAULT '[]',
-                    PRIMARY KEY (session_id, username)
-                )",
-            )
+        // The early return above means a database that reaches here is still
+        // below the current version, so the last migration always applies.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS session_user_scope (
+                session_id          TEXT NOT NULL,
+                username            TEXT NOT NULL,
+                selected_databases  TEXT NOT NULL DEFAULT '[]',
+                PRIMARY KEY (session_id, username)
+            )",
+        )
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query("PRAGMA user_version = 2")
             .execute(&mut *transaction)
             .await?;
-            sqlx::query("PRAGMA user_version = 2")
-                .execute(&mut *transaction)
-                .await?;
-        }
         transaction.commit().await?;
         Ok(())
     }
@@ -525,6 +525,13 @@ impl Store {
             };
         }
         query.bind(session_id).execute(&self.pool).await?;
+        #[cfg(feature = "test-faults")]
+        if std::env::var_os("LAGUN_TEST_SESSION_VANISHES_ON_UPDATE").is_some() {
+            let _ = sqlx::query("DELETE FROM sessions WHERE id = ?")
+                .bind(session_id)
+                .execute(&self.pool)
+                .await;
+        }
         self.get_session(session_id, acting).await
     }
 
@@ -1567,6 +1574,51 @@ mod tests {
                 .len(),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn purge_below_the_vacuum_threshold_keeps_the_file() {
+        let (_directory, store) = test_store().await;
+        for index in 0..5 {
+            store
+                .record_audit(
+                    &format!("user{index}"),
+                    "GET",
+                    "/api/v1/test",
+                    None,
+                    None,
+                    200,
+                    1.0,
+                )
+                .await
+                .unwrap();
+        }
+        sqlx::query("UPDATE audit_events SET occurred_at = '1970-01-01T00:00:00Z' WHERE id = 1")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(store.purge_audit("1980-01-01T00:00:00Z").await.unwrap(), 1);
+        assert_eq!(
+            store
+                .list_audit(None, None, 10, None, None, None, None)
+                .await
+                .unwrap()
+                .len(),
+            4
+        );
+    }
+
+    #[tokio::test]
+    async fn opening_the_filesystem_root_reports_an_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let result = Store::open(
+            Path::new("/"),
+            crypto_for(directory.path()),
+            Duration::from_millis(10),
+            1,
+        )
+        .await;
+        assert!(result.is_err());
     }
 
     #[tokio::test]

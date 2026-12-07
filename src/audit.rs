@@ -222,7 +222,8 @@ mod tests {
         };
         sink.record(record("first"));
         sink.record(record("second"));
-        assert_eq!(sink.dropped.load(Ordering::Relaxed), 1);
+        sink.record(record("third"));
+        assert_eq!(sink.dropped.load(Ordering::Relaxed), 2);
         sink.shutdown().await;
     }
 

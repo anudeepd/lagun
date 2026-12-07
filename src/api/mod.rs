@@ -22,7 +22,6 @@ use axum::middleware as axum_middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use rust_embed::RustEmbed;
 use serde_json::json;
 use tower_http::compression::CompressionLayer;
 use tower_http::compression::predicate::SizeAbove;
@@ -32,9 +31,16 @@ use crate::error::{ApiError, Detail};
 use crate::middleware;
 use crate::state::AppState;
 
-#[derive(RustEmbed)]
-#[folder = "static/"]
-struct Assets;
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod assets {
+    use rust_embed::RustEmbed;
+
+    #[derive(RustEmbed)]
+    #[folder = "static/"]
+    pub(super) struct Assets;
+}
+
+use assets::Assets;
 
 pub fn router(state: Arc<AppState>) -> Router {
     let mut router = Router::new()

@@ -261,6 +261,7 @@ mod tests {
         assert!(!registry.has_session("s2"));
         assert!(registry.has_execution("s1", "exec"));
         assert!(!registry.has_execution("s1", "other"));
+        assert!(!registry.has_execution("s2", "exec"));
         assert!(!registry.has_bulk("s1"));
 
         let list = registry.list();
@@ -317,6 +318,10 @@ mod tests {
         let result = registry
             .cancel_execution(&pools, "s1", "exec", Some("bob"))
             .await;
+        assert!(result.ok);
+        assert!(!query.is_cancelled());
+        // A different session id does not match either.
+        let result = registry.cancel_execution(&pools, "s9", "exec", None).await;
         assert!(result.ok);
         assert!(!query.is_cancelled());
 

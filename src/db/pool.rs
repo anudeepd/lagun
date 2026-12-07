@@ -159,9 +159,8 @@ impl Lease {
     }
 
     pub async fn disconnect(mut self) {
-        if let Some(conn) = self.conn.take() {
-            let _ = conn.disconnect().await;
-        }
+        let conn = self.conn.take().expect("lease connection present");
+        let _ = conn.disconnect().await;
     }
 }
 
@@ -374,11 +373,16 @@ impl PoolRegistry {
             return true;
         }
         #[cfg(feature = "test-faults")]
-        let healthy = std::env::var_os("LAGUN_TEST_UNHEALTHY_POOL").is_none()
-            && matches!(
-                tokio::time::timeout(self.config.acquire_timeout, conn.ping()).await,
-                Ok(Ok(()))
-            );
+        let healthy = if std::env::var_os("LAGUN_TEST_UNHEALTHY_ONCE").is_some() {
+            unsafe { std::env::remove_var("LAGUN_TEST_UNHEALTHY_ONCE") };
+            false
+        } else {
+            std::env::var_os("LAGUN_TEST_UNHEALTHY_POOL").is_none()
+                && matches!(
+                    tokio::time::timeout(self.config.acquire_timeout, conn.ping()).await,
+                    Ok(Ok(()))
+                )
+        };
         #[cfg(not(feature = "test-faults"))]
         let healthy = matches!(
             tokio::time::timeout(self.config.acquire_timeout, conn.ping()).await,
@@ -455,11 +459,12 @@ impl PoolRegistry {
             let _ = conn.query_drop(format!("KILL CONNECTION {id}")).await;
         }
         let _ = conn.disconnect().await;
-        tracing::warn!(
-            session = %pool.name(),
-            connections = %pool.active(),
-            "force-terminated database connections after the close grace period"
+        let session = pool.name();
+        let connections = pool.active();
+        let message = format!(
+            "force-terminated database connections for {session} after the close grace period ({connections} active)"
         );
+        tracing::warn!("{message}");
     }
 
     pub fn start_reaper(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
@@ -893,6 +898,57 @@ mod tests {
         unsafe { std::env::remove_var("LAGUN_TEST_REAP_DELAY_MS") };
         pool.active.store(0, std::sync::atomic::Ordering::Relaxed);
         assert!(registry.pools.contains_key(&session));
+    }
+
+    #[cfg(feature = "test-faults")]
+    #[tokio::test]
+    async fn reaper_skips_pools_that_close_during_the_sweep() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = test_store(directory.path()).await;
+        add_session(&store, "127.0.0.1", 1).await;
+        let session = store.list_sessions().await.unwrap()[0].id.clone();
+        let mut zero_idle = config();
+        zero_idle.pool_idle = Duration::ZERO;
+        let registry = PoolRegistry::new(std::sync::Arc::new(zero_idle), store);
+        let pool = registry.get_pool(&session, None).await.unwrap();
+        pool.last_used_millis
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        unsafe { std::env::set_var("LAGUN_TEST_REAP_DELAY_MS", "200") };
+        let reaper = {
+            let registry = registry.clone();
+            tokio::spawn(async move { registry.reap_once().await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        pool.closing
+            .store(true, std::sync::atomic::Ordering::Release);
+        reaper.await.unwrap();
+        unsafe { std::env::remove_var("LAGUN_TEST_REAP_DELAY_MS") };
+        assert!(registry.pools.contains_key(&session));
+    }
+
+    #[cfg(feature = "test-faults")]
+    #[tokio::test]
+    async fn malformed_delay_overrides_are_ignored() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = test_store(directory.path()).await;
+        add_session(&store, "127.0.0.1", 1).await;
+        let session = store.list_sessions().await.unwrap()[0].id.clone();
+        let registry = PoolRegistry::new(std::sync::Arc::new(config()), store.clone());
+        unsafe { std::env::set_var("LAGUN_TEST_POOL_LOCK_DELAY_MS", "not-a-number") };
+        registry.get_pool(&session, None).await.unwrap();
+        unsafe { std::env::remove_var("LAGUN_TEST_POOL_LOCK_DELAY_MS") };
+
+        let mut zero_idle = config();
+        zero_idle.pool_idle = Duration::ZERO;
+        zero_idle.pool_close_grace = Duration::from_millis(1);
+        let registry = PoolRegistry::new(std::sync::Arc::new(zero_idle), store);
+        let pool = registry.get_pool(&session, None).await.unwrap();
+        pool.last_used_millis
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        unsafe { std::env::set_var("LAGUN_TEST_REAP_DELAY_MS", "not-a-number") };
+        registry.reap_once().await;
+        unsafe { std::env::remove_var("LAGUN_TEST_REAP_DELAY_MS") };
+        assert!(!registry.pools.contains_key(&session));
     }
 
     #[tokio::test]

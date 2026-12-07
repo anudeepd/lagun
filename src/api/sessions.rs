@@ -641,6 +641,11 @@ mod tests {
             rustls::Error::General("tls failure".into()),
         )));
         assert_eq!(probe_error(&tls, false), "TLS handshake failed.");
+        let other = mysql_async::Error::Other(Box::new(std::io::Error::other("plain")));
+        assert_eq!(
+            probe_error(&other, false),
+            "The connection could not be established."
+        );
     }
 
     #[test]

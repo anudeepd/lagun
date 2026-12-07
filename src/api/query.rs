@@ -136,7 +136,8 @@ pub async fn execute_query(
     };
     let pool_wait_ms = elapsed_ms(pool_wait_started);
     test_pause("LAGUN_TEST_QUERY_ACQUIRE_DELAY_MS").await;
-    if active.set_thread(lease.thread_id()) || active.is_cancelled() {
+    active.set_thread(lease.thread_id());
+    if active.is_cancelled() {
         return Ok(Json(query_error(
             "Query cancelled",
             &request,
@@ -153,8 +154,8 @@ pub async fn execute_query(
         .default_db
         .clone()
         .filter(|database| !database.is_empty());
-    if effective_db != default_db
-        && let Some(database) = &effective_db
+    if let Some(database) = effective_db.as_deref()
+        && Some(database) != default_db.as_deref()
         && let Err(error) = set_database(&mut lease, database).await
     {
         return Ok(Json(
@@ -693,7 +694,10 @@ mod tests {
         );
         assert!(enforce_statement_scope(&session, "CALL app.proc()", Some("app")).is_err());
         assert!(enforce_statement_scope(&session, "INSERT INTO t VALUES (1)", None).is_err());
+        assert!(enforce_statement_scope(&session, "INSERT INTO t VALUES (1)", Some("app")).is_ok());
         assert!(enforce_statement_scope(&session, "INSERT INTO app.t VALUES (1)", None).is_ok());
+        assert!(enforce_statement_scope(&session, "DROP DATABASE app", Some("app")).is_ok());
+        assert!(enforce_statement_scope(&session, "DROP DATABASE other", Some("app")).is_err());
     }
 
     #[test]

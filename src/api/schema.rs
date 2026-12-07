@@ -218,9 +218,7 @@ fn merge_index_rows(result: Vec<Vec<Value>>) -> Vec<IndexInfo> {
         let unique = cell_i64(row.get(2)).unwrap_or(0) == 0;
         let index_type = cell_string_required(row.get(3));
         if let Some(index) = indexes.iter_mut().find(|index| index.name == name) {
-            if let Some(column) = column {
-                index.columns.push(column);
-            }
+            index.columns.extend(column);
         } else {
             indexes.push(IndexInfo {
                 name,

@@ -65,6 +65,16 @@ pub fn exec_error(error: ExecFailure) -> ApiError {
     ApiError::internal(error.to_string())
 }
 
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub fn bad_request_display(error: impl std::fmt::Display) -> ApiError {
+    ApiError::bad_request(error.to_string())
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub fn internal_display(error: impl std::fmt::Display) -> ApiError {
+    ApiError::internal(error.to_string())
+}
+
 pub fn cell_string(value: Option<&serde_json::Value>) -> Option<String> {
     match value? {
         serde_json::Value::String(text) => Some(text.clone()),
