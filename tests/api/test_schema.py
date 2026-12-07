@@ -82,9 +82,7 @@ async def test_list_tables_batch_rejects_empty_and_oversized_requests(
     assert oversized.status_code == 422
 
 
-async def test_list_tables_batch_enforces_database_scope(
-    client, mysql_server, test_db
-):
+async def test_list_tables_batch_enforces_database_scope(client, mysql_server, test_db):
     """A batch that mentions a database outside the session's scope is refused."""
     r = await client.post(
         "/api/v1/sessions",

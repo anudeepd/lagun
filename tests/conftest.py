@@ -275,6 +275,7 @@ async def session_id(client, mysql_server):
 @pytest.fixture
 def mysql_database(mysql_server):
     """Create only new schemas and drop only schemas this context created."""
+
     @asynccontextmanager
     async def database(name):
         quoted = "`" + name.replace("`", "``") + "`"

@@ -478,9 +478,7 @@ async def test_admin_user_mutations_reject_invalid_names_and_policy_failures(
     add_conflict = await http_client.post(
         "/api/v1/admin/users", json={"username": "bob"}, headers=admin
     )
-    remove_conflict = await http_client.delete(
-        "/api/v1/admin/users/bob", headers=admin
-    )
+    remove_conflict = await http_client.delete("/api/v1/admin/users/bob", headers=admin)
     assert add_conflict.status_code == 409
     assert remove_conflict.status_code == 409
 

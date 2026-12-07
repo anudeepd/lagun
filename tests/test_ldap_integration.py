@@ -69,7 +69,9 @@ def test_shipped_ldap_config_keeps_idle_timeout_reachable():
 
     from ldapgate.config import load_config
 
-    config = load_config(str(Path(__file__).resolve().parents[1] / "ldapgate.example.yaml"))
+    config = load_config(
+        str(Path(__file__).resolve().parents[1] / "ldapgate.example.yaml")
+    )
 
     assert config.proxy.idle_timeout > 0
     assert config.proxy.session_ttl >= config.proxy.idle_timeout
@@ -81,7 +83,9 @@ def test_shipped_ldap_config_allows_the_import_limit():
 
     from ldapgate.config import load_config
 
-    config = load_config(str(Path(__file__).resolve().parents[1] / "ldapgate.example.yaml"))
+    config = load_config(
+        str(Path(__file__).resolve().parents[1] / "ldapgate.example.yaml")
+    )
 
     assert config.proxy.max_body_size > 1024 * 1024 * 1024
 

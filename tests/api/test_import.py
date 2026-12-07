@@ -171,8 +171,7 @@ async def test_import_strategy_insert_ignore(client, session_id, test_db):
     alice_id = r.json()["rows"][0][0]
 
     duplicate_csv = (
-        f"id,name,age\n{alice_id},must-not-replace-Alice,99\n"
-        f"{alice_id + 10},Eve,40\n"
+        f"id,name,age\n{alice_id},must-not-replace-Alice,99\n{alice_id + 10},Eve,40\n"
     ).encode()
     r2 = await client.post(
         f"/api/v1/sessions/{session_id}/import",

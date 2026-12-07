@@ -228,10 +228,12 @@ async def test_queued_sequential_script_cancellation_prevents_execution(
         )
 
     monkeypatch.setattr(query_api, "_get_pool_or_404", get_pool)
-    running = asyncio.create_task(client.post(
-        "/api/v1/sessions/queued/query/script/sequential",
-        json={"execution_id": "queued-cancel", "sql": "SET @x=1; SELECT @x;"},
-    ))
+    running = asyncio.create_task(
+        client.post(
+            "/api/v1/sessions/queued/query/script/sequential",
+            json={"execution_id": "queued-cancel", "sql": "SET @x=1; SELECT @x;"},
+        )
+    )
     await asyncio.wait_for(acquired.wait(), 1)
     cancelled = await client.delete(
         "/api/v1/sessions/queued/query/script/queued-cancel"
@@ -267,10 +269,13 @@ async def test_sequential_runtime_limit_includes_pool_wait(client, monkeypatch):
 
     monkeypatch.setattr(query_api, "_get_pool_or_404", get_pool)
     monkeypatch.setattr(query_api, "_BULK_MAX_RUNTIME_SECONDS", 0.02)
-    response = await asyncio.wait_for(client.post(
-        "/api/v1/sessions/queued-timeout/query/script/sequential",
-        json={"execution_id": "queued-timeout", "sql": "SET @x=1;"},
-    ), 1)
+    response = await asyncio.wait_for(
+        client.post(
+            "/api/v1/sessions/queued-timeout/query/script/sequential",
+            json={"execution_id": "queued-timeout", "sql": "SET @x=1;"},
+        ),
+        1,
+    )
     result = response.json()
     assert result["ok"] is False
     assert result["statements_executed"] == 0

@@ -240,9 +240,7 @@ async def test_sequential_script_keeps_session_settings_for_all_statements(
     data = result.json()
     assert data["ok"] is True
     assert data["statements_executed"] == 7
-    assert any(
-        item["result"]["rows"] == [[42]] for item in data["result_sets"]
-    )
+    assert any(item["result"]["rows"] == [[42]] for item in data["result_sets"])
 
     session_value = await client.post(
         f"/api/v1/sessions/{session_id}/query",
@@ -365,7 +363,9 @@ async def test_sequential_call_limits_and_drains_every_result_set(
     )
     data = response.json()
     assert data["ok"] is True, data
-    row_results = [item["result"] for item in data["result_sets"] if item["result"]["columns"]]
+    row_results = [
+        item["result"] for item in data["result_sets"] if item["result"]["columns"]
+    ]
     assert [result["rows"] for result in row_results] == [[[1], [2]], [[4]], []]
     assert all(result["truncated"] for result in row_results)
     assert data["statements_executed"] == 3
@@ -396,14 +396,17 @@ async def test_sequential_timeout_stops_before_following_write(
     from lagun.api import query as query_api
 
     monkeypatch.setattr(query_api, "_BULK_MAX_RUNTIME_SECONDS", 0.1)
-    response = await asyncio.wait_for(client.post(
-        f"/api/v1/sessions/{session_id}/query/script/sequential",
-        json={
-            "execution_id": "sleep-timeout",
-            "database": test_db,
-            "sql": "SELECT SLEEP(10); INSERT INTO users(name) VALUES ('should not run');",
-        },
-    ), 2)
+    response = await asyncio.wait_for(
+        client.post(
+            f"/api/v1/sessions/{session_id}/query/script/sequential",
+            json={
+                "execution_id": "sleep-timeout",
+                "database": test_db,
+                "sql": "SELECT SLEEP(10); INSERT INTO users(name) VALUES ('should not run');",
+            },
+        ),
+        2,
+    )
     data = response.json()
     assert data["ok"] is False
     assert data["statements_executed"] == 0
@@ -421,14 +424,16 @@ async def test_running_sequential_cancellation_skips_following_writes(
     import aiomysql
     from lagun.api import query as query_api
 
-    running = asyncio.create_task(client.post(
-        f"/api/v1/sessions/{session_id}/query/script/sequential",
-        json={
-            "execution_id": "running-sequence-cancel",
-            "database": test_db,
-            "sql": "SELECT SLEEP(10); INSERT INTO users(name) VALUES ('should not run');",
-        },
-    ))
+    running = asyncio.create_task(
+        client.post(
+            f"/api/v1/sessions/{session_id}/query/script/sequential",
+            json={
+                "execution_id": "running-sequence-cancel",
+                "database": test_db,
+                "sql": "SELECT SLEEP(10); INSERT INTO users(name) VALUES ('should not run');",
+            },
+        )
+    )
     conn = await aiomysql.connect(
         host=mysql_server.host,
         port=mysql_server.port,
@@ -446,7 +451,8 @@ async def test_running_sequential_cancellation_skips_following_writes(
                     ).get("running-sequence-cancel")
                     if any(
                         row[0] == thread_id
-                        and row[7] and row[7].startswith("SELECT SLEEP(10)")
+                        and row[7]
+                        and row[7].startswith("SELECT SLEEP(10)")
                         for row in await cur.fetchall()
                     ):
                         break

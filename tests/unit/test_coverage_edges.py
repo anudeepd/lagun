@@ -26,9 +26,9 @@ def test_package_version_falls_back_to_pyproject(monkeypatch):
         raise lagun.PackageNotFoundError
 
     monkeypatch.setattr(lagun, "version", missing)
-    project = tomllib.loads(
-        (Path(__file__).parents[2] / "pyproject.toml").read_text()
-    )["project"]
+    project = tomllib.loads((Path(__file__).parents[2] / "pyproject.toml").read_text())[
+        "project"
+    ]
     assert lagun._resolve_version() == project["version"]
 
 

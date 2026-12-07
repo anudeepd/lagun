@@ -112,8 +112,7 @@ async def test_row_update_does_not_mass_update_duplicates(client, session_id, te
         f"/api/v1/sessions/{session_id}/query",
         json={
             "sql": (
-                "SELECT note, COUNT(*) FROM duplicate_users "
-                "GROUP BY note ORDER BY note"
+                "SELECT note, COUNT(*) FROM duplicate_users GROUP BY note ORDER BY note"
             ),
             "database": test_db,
         },
