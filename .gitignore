@@ -49,3 +49,7 @@ PLAN-*.md
 TESTING.md
 !docs/TESTING.md
 TODO.md
+
+# Wheel packaging
+/.venv-wheel/
+/dist/

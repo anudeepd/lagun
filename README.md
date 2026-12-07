@@ -35,6 +35,20 @@ The frontend build writes to `static/`, which `rust-embed` compiles into the
 binary. A release build is self-contained. Copy `target/release/lagun` to the
 target host and run it.
 
+### Install the wheel
+
+Every release also publishes one platform-specific wheel per target. The wheel
+carries the same binary and has no Python runtime dependencies:
+
+```bash
+pip install lagun
+lagun serve
+```
+
+Build it locally with `make wheel`, then install `dist/lagun-*.whl`.
+`make install-smoke` checks the CLI, the health endpoint, the embedded SPA, and
+the LDAP login redirect.
+
 ### Requirements
 
 - MySQL 8.0 or MariaDB 10.5 or newer for the databases you connect to
@@ -134,7 +148,7 @@ MariaDB and SQLite data. Full method and raw JSON are in
 | Idle resident memory | 14.5 MB | 68 MB | 4.7x less |
 | Resident memory under query load | 51 MB | 110 MB | 2x less |
 | Startup to ready | 13 to 29 ms | 181 to 186 ms | about 10x |
-| Release binary | 15 MB | wheel plus Python runtime | |
+| Release artifact | one 15 MB binary | wheel plus Python runtime | |
 
 The health endpoint is the HTTP ceiling. The metadata endpoint is limited by the
 eight-connection SQLite pool, not by HTTP. The `SELECT 1` result is limited by
@@ -158,11 +172,10 @@ branch.
 
 ## LDAP authentication
 
-Build with the `ldap` feature to embed the shared LDAPGate middleware. The same
-`ldapgate.yaml` works in embedded and standalone-proxy deployments.
+Release binaries and wheels compile the shared LDAPGate middleware in. The
+same `ldapgate.yaml` works in embedded and standalone-proxy deployments.
 
 ```bash
-cargo build --release --features ldap
 lagun serve --host 127.0.0.1 --port 8080 \
   --ldap-config /etc/lagun/ldapgate.yaml \
   --admin-user alice
@@ -224,8 +237,8 @@ connections:
   If the keyring is unavailable, the fallback file is used.
 - Set `LAGUN_DISABLE_KEYRING=1` on headless hosts where keyring access would
   block, and keep the key file stable.
-- In-process LDAPGate is back behind the optional `ldap` feature. Build with
-  `--features ldap` for embedded sessions, or set `LAGUN_LDAP_PROXY_MODE=1` to
+- In-process LDAPGate is compiled into release builds and wheels. Set
+  `LAGUN_LDAP_PROXY_MODE=1` to
   keep the standalone proxy mode above.
 - Multi-statement input on `POST /query` is rejected instead of silently running
   only the first statement. The SPA already splits scripts before sending them.

@@ -11,8 +11,16 @@ permissions:
   contents: write
 
 jobs:
+  version:
+    name: Verify the release tag
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: node scripts/release-version.mjs check "${{ inputs.tag }}"
+
   build:
-    name: Build ${{ matrix.target }}
+    name: Binary ${{ matrix.target }}
+    needs: version
     strategy:
       fail-fast: false
       matrix:
@@ -41,7 +49,7 @@ jobs:
           npm ci
           npm run build
       - name: Build the server
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --features ldap --target ${{ matrix.target }}
       - name: Package
         run: |
           mkdir -p dist
@@ -51,8 +59,59 @@ jobs:
           name: ${{ matrix.artifact }}
           path: dist/${{ matrix.artifact }}
 
+  wheel:
+    name: Wheel ${{ matrix.target }}
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            runner: macos-15
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: wheel-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Build the SPA
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          manylinux: auto
+          command: build
+          args: --release --out dist
+      - name: Smoke-test the wheel without LDAP
+        run: node scripts/smoke-wheel.mjs dist
+      - name: Smoke-test the wheel with LDAP configured
+        run: node scripts/smoke-wheel.mjs dist --ldap
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lagun-wheel-${{ matrix.target }}
+          path: dist/*.whl
+          if-no-files-found: error
+
   publish:
-    needs: build
+    needs: [build, wheel]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
