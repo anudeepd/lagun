@@ -8,7 +8,7 @@
 
 import { readFileSync } from "node:fs";
 
-const path = process.argv[2] ?? "coverage/rust.lcov";
+const path = process.argv[2] ?? "coverage/rust-lcov.info";
 const text = readFileSync(path, "utf8");
 
 const lines = new Map();

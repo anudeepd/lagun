@@ -79,7 +79,7 @@ then starts an instrumented release server for the Playwright suite. It writes
 three files. `coverage/rust-summary.txt` is the raw `llvm-cov report` table.
 Its line total includes source lines with no execution counter, such as closing
 braces and multi-line macro arguments, so it is not the coverage gate.
-`coverage/rust.lcov` is the raw lcov export. `coverage/rust-executable-summary.txt`
+`coverage/rust-lcov.info` is the raw lcov export. `coverage/rust-executable-summary.txt`
 counts only instrumented `DA` lines and `BRDA` branches and is the number to
 watch. It needs the nightly toolchain, `cargo-llvm-cov`, MariaDB, and installed
 frontend/e2e dependencies.

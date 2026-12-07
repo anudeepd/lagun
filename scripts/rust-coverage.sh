@@ -2,7 +2,7 @@
 # Combined Rust coverage: unit, live integration, and Playwright backend paths.
 #
 # Requires the nightly toolchain, cargo-llvm-cov, a local MariaDB, and installed
-# frontend/e2e dependencies. Writes a text summary and coverage/rust.lcov.
+# frontend/e2e dependencies. Writes a text summary and coverage/rust-lcov.info.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -116,8 +116,8 @@ mkdir -p coverage
 "$LLVM_BIN/llvm-cov" export "${ARGS[@]}" \
   -instr-profile="$TARGET/combined.profdata" \
   -ignore-filename-regex="$IGNORE" \
-  -format=lcov > coverage/rust.lcov
-node "$ROOT/scripts/rust-coverage-summary.mjs" coverage/rust.lcov \
+  -format=lcov > coverage/rust-lcov.info
+node "$ROOT/scripts/rust-coverage-summary.mjs" coverage/rust-lcov.info \
   | tee coverage/rust-executable-summary.txt
-echo "wrote coverage/rust-summary.txt, coverage/rust.lcov, and coverage/rust-executable-summary.txt"
+echo "wrote coverage/rust-summary.txt, coverage/rust-lcov.info, and coverage/rust-executable-summary.txt"
 exit "$E2E_STATUS"

@@ -69,22 +69,24 @@ jobs:
 
       - name: Run Rust tests with line and branch coverage
         run: ./scripts/rust-coverage.sh
+        env:
+          LAGUN_MYSQL_BASE: /tmp
 
       - name: Run frontend tests with coverage
         run: npm --prefix frontend run test:coverage
 
       - name: Normalize LCOV source paths for SonarQube Cloud
-        run: node scripts/normalize-sonar-lcov.mjs coverage/rust.lcov coverage/frontend/lcov.info
+        run: node scripts/normalize-sonar-lcov.mjs coverage/rust-lcov.info coverage/frontend/lcov.info
 
       - name: Verify Sonar coverage reports
         run: |
           set -euo pipefail
-          test -s coverage/rust.lcov
+          test -s coverage/rust-lcov.info
           test -s coverage/frontend/lcov.info
-          grep -q '^SF:src/' coverage/rust.lcov
-          grep -q '^DA:' coverage/rust.lcov
-          grep -q '^BRDA:' coverage/rust.lcov
-          if grep -q '^SF:/' coverage/rust.lcov; then
+          grep -q '^SF:src/' coverage/rust-lcov.info
+          grep -q '^DA:' coverage/rust-lcov.info
+          grep -q '^BRDA:' coverage/rust-lcov.info
+          if grep -q '^SF:/' coverage/rust-lcov.info; then
             echo "::error::Rust coverage contains absolute source paths"
             exit 1
           fi
