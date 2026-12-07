@@ -106,6 +106,49 @@ jobs:
           name: lagun-wheel
           path: dist/*.whl
 
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --all-targets --features ldap -- -D warnings
+      - name: Unit tests
+        run: cargo test --lib
+      - name: LDAP unit tests
+        run: cargo test --features ldap --lib
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Build the SPA
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          args: --release --out dist
+      - name: Smoke-test the wheel without LDAP
+        run: node scripts/smoke-wheel.mjs dist
+      - name: Smoke-test the wheel with LDAP configured
+        run: node scripts/smoke-wheel.mjs dist --ldap
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lagun-wheel-windows
+          path: dist/*.whl
+
   e2e:
     name: Browser end-to-end tests
     runs-on: ubuntu-latest

@@ -60,6 +60,7 @@ fn env_bool(name: &str) -> bool {
 
 fn home_dir() -> PathBuf {
     std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
 }
@@ -136,7 +137,10 @@ fn shellexpand_home(value: &str) -> String {
     if value == "~" {
         return home_dir().to_string_lossy().into_owned();
     }
-    if let Some(rest) = value.strip_prefix("~/") {
+    if let Some(rest) = value
+        .strip_prefix("~/")
+        .or_else(|| value.strip_prefix("~\\"))
+    {
         return home_dir().join(rest).to_string_lossy().into_owned();
     }
     value.to_string()
