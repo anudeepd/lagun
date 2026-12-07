@@ -731,7 +731,7 @@ mod tests {
         assert_eq!(registry.active_query_count(), 0);
 
         // An idle pool is reaped once the idle threshold is met.
-        std::thread::sleep(Duration::from_millis(2));
+        tokio::time::sleep(Duration::from_millis(2)).await;
         let mut zero_idle = config();
         zero_idle.pool_idle = Duration::ZERO;
         let registry_zero = PoolRegistry::new(std::sync::Arc::new(zero_idle), store.clone());

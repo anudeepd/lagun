@@ -82,20 +82,7 @@ fn static_directory() -> Option<ldapgate::StaticDirectory> {
 mod tests {
     use super::*;
 
-    const YAML: &str = r#"
-ldap:
-  url: ldaps://ldap.example.com:636
-  bind_dn: cn=svc,dc=example,dc=com
-  bind_password: secret
-  base_dn: dc=example,dc=com
-  user_filter: "(uid={username})"
-  allowed_users: [alice]
-proxy:
-  secret_key: "p8Kq2vN7xR4mT9wY6cJ3hF5sD1aL0zB8"
-  secure_cookies: false
-  idle_timeout: 900
-  static_paths: ["/healthz"]
-"#;
+    const YAML: &str = include_str!("../tests/fixtures/ldap.yaml");
 
     #[test]
     fn augment_adds_lagun_defaults_without_duplicates() {
