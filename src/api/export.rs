@@ -615,23 +615,25 @@ async fn run_with_deadline<T>(
     }
 }
 
-async fn auto_increment_columns(
+const AUTO_INCREMENT_COLUMNS_SQL: &str = "SELECT COLUMN_NAME FROM information_schema.COLUMNS \
+     WHERE TABLE_SCHEMA={database} AND TABLE_NAME={table} AND EXTRA LIKE '%auto_increment%' \
+     ORDER BY ORDINAL_POSITION";
+const PRIMARY_KEY_COLUMNS_SQL: &str = "SELECT COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE \
+     WHERE TABLE_SCHEMA={database} AND TABLE_NAME={table} AND CONSTRAINT_NAME='PRIMARY' \
+     ORDER BY ORDINAL_POSITION";
+
+async fn information_schema_columns(
     state: &Arc<AppState>,
     lease: &mut Lease,
     request: &ExportRequest,
     deadline: Instant,
+    template: &str,
+    missing_table: &str,
 ) -> Result<Vec<String>, ExportError> {
-    let table = request
-        .table
-        .as_ref()
-        .expect("auto-increment discovery requires a table");
-    let sql = format!(
-        "SELECT COLUMN_NAME FROM information_schema.COLUMNS \
-         WHERE TABLE_SCHEMA={} AND TABLE_NAME={} AND EXTRA LIKE '%auto_increment%' \
-         ORDER BY ORDINAL_POSITION",
-        sql_string(&request.database),
-        sql_string(table)
-    );
+    let table = request.table.as_ref().expect(missing_table);
+    let sql = template
+        .replace("{database}", &sql_string(&request.database))
+        .replace("{table}", &sql_string(table));
     let names: Vec<String> = run_with_deadline(
         lease.conn().query(sql),
         deadline,
@@ -642,31 +644,38 @@ async fn auto_increment_columns(
     Ok(names)
 }
 
+async fn auto_increment_columns(
+    state: &Arc<AppState>,
+    lease: &mut Lease,
+    request: &ExportRequest,
+    deadline: Instant,
+) -> Result<Vec<String>, ExportError> {
+    information_schema_columns(
+        state,
+        lease,
+        request,
+        deadline,
+        AUTO_INCREMENT_COLUMNS_SQL,
+        "auto-increment discovery requires a table",
+    )
+    .await
+}
+
 async fn primary_key_columns(
     state: &Arc<AppState>,
     lease: &mut Lease,
     request: &ExportRequest,
     deadline: Instant,
 ) -> Result<Vec<String>, ExportError> {
-    let table = request
-        .table
-        .as_ref()
-        .expect("delete exports require a table");
-    let sql = format!(
-        "SELECT COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE \
-         WHERE TABLE_SCHEMA={} AND TABLE_NAME={} AND CONSTRAINT_NAME='PRIMARY' \
-         ORDER BY ORDINAL_POSITION",
-        sql_string(&request.database),
-        sql_string(table)
-    );
-    let names: Vec<String> = run_with_deadline(
-        lease.conn().query(sql),
+    information_schema_columns(
+        state,
+        lease,
+        request,
         deadline,
-        0,
-        state.config.export_max_runtime,
+        PRIMARY_KEY_COLUMNS_SQL,
+        "delete exports require a table",
     )
-    .await?;
-    Ok(names)
+    .await
 }
 
 fn where_clause(

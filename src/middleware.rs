@@ -341,7 +341,61 @@ pub fn round2(value: f64) -> f64 {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use crate::config::{Config, CryptoConfig, LdapConfig};
+    use crate::state::AppState;
     use tower::util::ServiceExt;
+
+    fn test_config(
+        directory: &tempfile::TempDir,
+        ldap_path: std::path::PathBuf,
+        proxy_mode: bool,
+    ) -> Arc<Config> {
+        Arc::new(Config {
+            db_path: directory.path().join("lagun.db"),
+            sqlite_busy: std::time::Duration::from_millis(10),
+            sqlite_pool_size: 1,
+            audit_warning_interval: std::time::Duration::from_secs(60),
+            pool_max_size: 1,
+            global_connection_limit: 1,
+            acquire_timeout: std::time::Duration::from_secs(1),
+            pool_idle: std::time::Duration::from_secs(1),
+            pool_reap_interval: std::time::Duration::from_secs(1),
+            pool_close_grace: std::time::Duration::from_secs(1),
+            db_healthcheck_interval: std::time::Duration::from_secs(1),
+            query_max_runtime: std::time::Duration::from_secs(1),
+            query_max_result_rows: 10,
+            export_max_runtime: std::time::Duration::from_secs(1),
+            export_max_concurrency: 1,
+            export_queue_timeout: std::time::Duration::from_secs(1),
+            bulk_max_statements: 1,
+            bulk_max_body_bytes: 1024,
+            bulk_max_statement_bytes: 1024,
+            bulk_lock_wait_timeout: 1,
+            bulk_max_runtime: std::time::Duration::from_secs(1),
+            import_max_file_bytes: 1024,
+            import_max_runtime: std::time::Duration::from_secs(1),
+            import_max_batch_bytes: 1024,
+            import_max_statement_bytes: 1024,
+            allowed_db_hosts: Vec::new(),
+            ldap: Some(LdapConfig {
+                proxy_mode,
+                config_path: ldap_path,
+                trusted_proxies: vec!["127.0.0.0/8".parse().unwrap()],
+                user_header: "x-forwarded-user".into(),
+                admin_users: Vec::new(),
+                connections_config: None,
+            }),
+            log_file: None,
+            dev: false,
+            static_dir: None,
+            crypto: CryptoConfig {
+                keyring_service: "unused".into(),
+                keyring_account: "unused".into(),
+                fallback_key_path: directory.path().join("master.key"),
+                disable_keyring: true,
+            },
+        })
+    }
 
     #[test]
     fn audit_details_covers_empty_invalid_and_redaction() {
@@ -431,62 +485,13 @@ mod tests {
 
     #[tokio::test]
     async fn ldap_middleware_requires_connect_info_and_session_access() {
-        use std::sync::Arc;
-
         use axum::extract::ConnectInfo;
         use axum::routing::get;
-
-        use crate::config::{Config, CryptoConfig, LdapConfig};
-        use crate::state::AppState;
 
         let directory = tempfile::tempdir().unwrap();
         let ldap_path = directory.path().join("ldapgate.yaml");
         std::fs::write(&ldap_path, "ldap:\n  allowed_users:\n    - alice\n").unwrap();
-        let config = Arc::new(Config {
-            db_path: directory.path().join("lagun.db"),
-            sqlite_busy: std::time::Duration::from_millis(10),
-            sqlite_pool_size: 1,
-            audit_warning_interval: std::time::Duration::from_secs(60),
-            pool_max_size: 1,
-            global_connection_limit: 1,
-            acquire_timeout: std::time::Duration::from_secs(1),
-            pool_idle: std::time::Duration::from_secs(1),
-            pool_reap_interval: std::time::Duration::from_secs(1),
-            pool_close_grace: std::time::Duration::from_secs(1),
-            db_healthcheck_interval: std::time::Duration::from_secs(1),
-            query_max_runtime: std::time::Duration::from_secs(1),
-            query_max_result_rows: 10,
-            export_max_runtime: std::time::Duration::from_secs(1),
-            export_max_concurrency: 1,
-            export_queue_timeout: std::time::Duration::from_secs(1),
-            bulk_max_statements: 1,
-            bulk_max_body_bytes: 1024,
-            bulk_max_statement_bytes: 1024,
-            bulk_lock_wait_timeout: 1,
-            bulk_max_runtime: std::time::Duration::from_secs(1),
-            import_max_file_bytes: 1024,
-            import_max_runtime: std::time::Duration::from_secs(1),
-            import_max_batch_bytes: 1024,
-            import_max_statement_bytes: 1024,
-            allowed_db_hosts: Vec::new(),
-            ldap: Some(LdapConfig {
-                proxy_mode: true,
-                config_path: ldap_path,
-                trusted_proxies: vec!["127.0.0.0/8".parse().unwrap()],
-                user_header: "x-forwarded-user".into(),
-                admin_users: Vec::new(),
-                connections_config: None,
-            }),
-            log_file: None,
-            dev: false,
-            static_dir: None,
-            crypto: CryptoConfig {
-                keyring_service: "unused".into(),
-                keyring_account: "unused".into(),
-                fallback_key_path: directory.path().join("master.key"),
-                disable_keyring: true,
-            },
-        });
+        let config = test_config(&directory, ldap_path, true);
         let state = AppState::new(config).await.unwrap();
         let router = axum::Router::new()
             .route("/", get(|| async { "ok" }))
@@ -530,6 +535,23 @@ mod tests {
             response.status(),
             axum::http::StatusCode::INTERNAL_SERVER_ERROR
         );
+        state.restore_ldap_user("alice");
+        state.shutdown().await;
+    }
+
+    #[cfg(feature = "ldap")]
+    #[tokio::test]
+    async fn embedded_auth_rejects_unauthenticated_requests() {
+        let directory = tempfile::tempdir().unwrap();
+        let ldap_path = directory.path().join("ldapgate.yaml");
+        std::fs::write(&ldap_path, include_str!("../tests/fixtures/ldap.yaml")).unwrap();
+        let state = AppState::new(test_config(&directory, ldap_path, false))
+            .await
+            .unwrap();
+        let request = Request::builder().body(Body::empty()).unwrap();
+        let error = request_identity(&state, &request, None).unwrap_err();
+        assert_eq!(error.status, axum::http::StatusCode::UNAUTHORIZED);
+        state.restore_ldap_user("alice");
         state.shutdown().await;
     }
 

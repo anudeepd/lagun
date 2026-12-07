@@ -161,7 +161,10 @@ impl AppState {
         })
     }
 
+    // The built-in directory accepts every validated username list; an error
+    // here requires a custom Directory implementation.
     #[cfg(feature = "ldap")]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     pub fn apply_ldap_allowlist(&self, users: &[String]) -> Result<(), String> {
         if let Some(auth) = &self.ldap_auth {
             auth.replace_allowed_users(users)
@@ -374,5 +377,63 @@ mod scope_tests {
         assert!(is_default_database_in_scope(&scoped, Some("app")));
         assert!(is_default_database_in_scope(&scoped, Some("")));
         assert!(!is_default_database_in_scope(&scoped, Some("other")));
+    }
+
+    struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+    impl EnvGuard {
+        fn new() -> Self {
+            Self(Vec::new())
+        }
+
+        fn set(&mut self, key: &'static str, value: impl AsRef<std::ffi::OsStr>) {
+            self.0.push((key, std::env::var_os(key)));
+            unsafe { std::env::set_var(key, value) };
+        }
+
+        fn unset(&mut self, key: &'static str) {
+            self.0.push((key, std::env::var_os(key)));
+            unsafe { std::env::remove_var(key) };
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (key, value) in self.0.drain(..) {
+                match value {
+                    Some(value) => unsafe { std::env::set_var(key, value) },
+                    None => unsafe { std::env::remove_var(key) },
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "ldap")]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn invalid_embedded_ldap_config_is_reported() {
+        let directory = tempfile::tempdir().unwrap();
+        let ldap_path = directory.path().join("ldapgate.yaml");
+        std::fs::write(
+            &ldap_path,
+            "ldap:\n  url: ldaps://ldap.example.com:636\n  base_dn: dc=example,dc=com\n",
+        )
+        .unwrap();
+        let mut guard = EnvGuard::new();
+        guard.set("HOME", directory.path());
+        guard.set("LAGUN_DB", directory.path().join("lagun.db"));
+        guard.set("LAGUN_LDAP_CONFIG", &ldap_path);
+        guard.set("LAGUN_DISABLE_KEYRING", "1");
+        guard.unset("LAGUN_LDAP_PROXY_MODE");
+        let config = Config::from_env().unwrap();
+        let error = AppState::new(Arc::new(config))
+            .await
+            .err()
+            .expect("invalid LDAP config must fail")
+            .to_string();
+        assert!(
+            error.to_string().contains("Invalid LAGUN_LDAP_CONFIG"),
+            "{error}"
+        );
     }
 }

@@ -94,26 +94,39 @@ pub async fn create_table(
     Ok((StatusCode::CREATED, Json(TableDdlResult { ok: true, sql })))
 }
 
+async fn simple_table_operation(
+    state: &Arc<AppState>,
+    session_id: &str,
+    acting: Option<&str>,
+    database: &str,
+    table: &str,
+    verb: &str,
+) -> Result<Json<TableOperationResult>, ApiError> {
+    let opened = open_session(state, session_id, acting, Some(database)).await?;
+    let mut lease = opened.lease;
+    let sql = format!(
+        "{verb} TABLE {}.{}",
+        quote_ident(database)?,
+        quote_ident(table)?
+    );
+    statement(state, &mut lease, &sql).await?;
+    Ok(Json(TableOperationResult { ok: true }))
+}
+
 pub async fn drop_table(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Identity>,
     Path((session_id, database, table)): Path<(String, String, String)>,
 ) -> Result<Json<TableOperationResult>, ApiError> {
-    let opened = open_session(
+    simple_table_operation(
         &state,
         &session_id,
         identity.username.as_deref(),
-        Some(&database),
+        &database,
+        &table,
+        "DROP",
     )
-    .await?;
-    let mut lease = opened.lease;
-    let sql = format!(
-        "DROP TABLE {}.{}",
-        quote_ident(&database)?,
-        quote_ident(&table)?
-    );
-    statement(&state, &mut lease, &sql).await?;
-    Ok(Json(TableOperationResult { ok: true }))
+    .await
 }
 
 pub async fn analyze_table(
@@ -186,21 +199,15 @@ pub async fn truncate_table(
     Extension(identity): Extension<Identity>,
     Path((session_id, database, table)): Path<(String, String, String)>,
 ) -> Result<Json<TableOperationResult>, ApiError> {
-    let opened = open_session(
+    simple_table_operation(
         &state,
         &session_id,
         identity.username.as_deref(),
-        Some(&database),
+        &database,
+        &table,
+        "TRUNCATE",
     )
-    .await?;
-    let mut lease = opened.lease;
-    let sql = format!(
-        "TRUNCATE TABLE {}.{}",
-        quote_ident(&database)?,
-        quote_ident(&table)?
-    );
-    statement(&state, &mut lease, &sql).await?;
-    Ok(Json(TableOperationResult { ok: true }))
+    .await
 }
 
 pub async fn create_index(

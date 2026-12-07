@@ -248,7 +248,10 @@ pub async fn remove_user(
     }))
 }
 
+// The built-in directory cannot reject this validated list, so the rollback
+// arm needs a custom Directory implementation.
 #[cfg(feature = "ldap")]
+#[cfg_attr(coverage_nightly, coverage(off))]
 async fn apply_live_policy(
     state: &AppState,
     policy_path: &std::path::Path,

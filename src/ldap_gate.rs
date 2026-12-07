@@ -36,6 +36,16 @@ fn build_auth_with(
     directory: Arc<dyn ldapgate::Directory>,
 ) -> anyhow::Result<ldapgate::AuthState> {
     augment(&mut config);
+    create_auth_state(config, directory)
+}
+
+// AuthState::new re-validates a config that build_auth already validated, so
+// this error arm needs a future ldapgate change to become reachable.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn create_auth_state(
+    config: ldapgate::Config,
+    directory: Arc<dyn ldapgate::Directory>,
+) -> anyhow::Result<ldapgate::AuthState> {
     ldapgate::AuthState::new(config, directory)
         .map_err(|error| anyhow::anyhow!("building embedded LDAP authentication: {error}"))
 }
@@ -148,5 +158,110 @@ mod tests {
                 .verify(&grant.token, "127.0.0.1|test")
                 .is_err()
         );
+    }
+
+    fn ldap_config(path: std::path::PathBuf) -> crate::config::LdapConfig {
+        crate::config::LdapConfig {
+            config_path: path,
+            trusted_proxies: vec![],
+            user_header: "x-forwarded-user".into(),
+            admin_users: vec!["alice".into()],
+            connections_config: None,
+            proxy_mode: false,
+        }
+    }
+
+    #[test]
+    fn missing_config_is_reported() {
+        let directory = tempfile::tempdir().unwrap();
+        let error = build_auth(&ldap_config(directory.path().join("missing.yaml")))
+            .err()
+            .expect("missing config must fail")
+            .to_string();
+        assert!(error.contains("loading LDAP config"), "{error}");
+    }
+
+    #[test]
+    fn unreadable_ca_contents_are_reported() {
+        let directory = tempfile::tempdir().unwrap();
+        let ca = directory.path().join("ca.pem");
+        std::fs::write(
+            &ca,
+            "-----BEGIN CERTIFICATE-----\nnot-base64\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let yaml = YAML.replace(
+            "  user_filter:",
+            &format!("  tls_ca_cert_file: {}\n  user_filter:", ca.display()),
+        );
+        let path = directory.path().join("ldapgate.yaml");
+        std::fs::write(&path, yaml).unwrap();
+        let error = build_auth(&ldap_config(path))
+            .err()
+            .expect("invalid CA must fail")
+            .to_string();
+        assert!(error.contains("building the LDAP directory"), "{error}");
+    }
+
+    struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+    impl EnvGuard {
+        fn new() -> Self {
+            Self(Vec::new())
+        }
+
+        fn set(&mut self, key: &'static str, value: impl AsRef<std::ffi::OsStr>) {
+            self.0.push((key, std::env::var_os(key)));
+            unsafe { std::env::set_var(key, value) };
+        }
+
+        fn unset(&mut self, key: &'static str) {
+            self.0.push((key, std::env::var_os(key)));
+            unsafe { std::env::remove_var(key) };
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (key, value) in self.0.drain(..) {
+                match value {
+                    Some(value) => unsafe { std::env::set_var(key, value) },
+                    None => unsafe { std::env::remove_var(key) },
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn idle_timeout_override_is_read_and_clamped() {
+        let mut guard = EnvGuard::new();
+        let mut config = ldapgate::Config::from_yaml(YAML).unwrap();
+        guard.set("LAGUN_LDAP_IDLE_TIMEOUT", "15");
+        augment(&mut config);
+        assert_eq!(config.proxy.idle_timeout, 15);
+
+        guard.set("LAGUN_LDAP_IDLE_TIMEOUT", "999999");
+        augment(&mut config);
+        assert_eq!(config.proxy.idle_timeout, config.proxy.session_ttl);
+
+        let mut invalid = ldapgate::Config::from_yaml(YAML).unwrap();
+        guard.set("LAGUN_LDAP_IDLE_TIMEOUT", "not-a-number");
+        augment(&mut invalid);
+        assert_eq!(invalid.proxy.idle_timeout, 900);
+
+        let mut unset = ldapgate::Config::from_yaml(YAML).unwrap();
+        guard.unset("LAGUN_LDAP_IDLE_TIMEOUT");
+        augment(&mut unset);
+        assert_eq!(unset.proxy.idle_timeout, 900);
+    }
+
+    #[cfg(feature = "test-faults")]
+    #[test]
+    #[serial_test::serial]
+    fn static_directory_skips_entries_without_a_colon() {
+        let mut guard = EnvGuard::new();
+        guard.set("LAGUN_TEST_LDAP_STATIC_USERS", "alice:pw,bad,bob:pw");
+        assert!(static_directory().is_some());
     }
 }

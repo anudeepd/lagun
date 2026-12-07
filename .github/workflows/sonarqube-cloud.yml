@@ -107,3 +107,8 @@ jobs:
         uses: SonarSource/sonarqube-quality-gate-action@v1
         with:
           pollingTimeoutSec: 600
+
+      - name: Require 100% coverage and zero duplication
+        run: node scripts/check-sonar-quality.mjs
+        env:
+          SONAR_PROJECT_KEY: ${{ steps.sonar-auth.outputs.project-key }}

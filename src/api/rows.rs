@@ -128,6 +128,34 @@ pub async fn cell_update(
     }
 }
 
+async fn checked_row_key(
+    state: &Arc<AppState>,
+    lease: &mut Lease,
+    database: &str,
+    table: &str,
+    primary_key: &serde_json::Map<String, Value>,
+) -> Result<Option<RowKey>, RowOpError> {
+    let row_key = load_row_key(state, lease, database, table)
+        .await
+        .map_err(RowOpError::Other)?;
+    check_row_key(row_key.as_ref(), primary_key).map_err(RowOpError::Other)?;
+    Ok(row_key)
+}
+
+async fn update_data_types(
+    state: &Arc<AppState>,
+    lease: &mut Lease,
+    database: &str,
+    table: &str,
+    primary_key: &serde_json::Map<String, Value>,
+    columns: &mut Vec<String>,
+) -> Result<HashMap<String, String>, RowOpError> {
+    columns.extend(primary_key.keys().cloned());
+    column_data_types(state, lease, database, table, columns)
+        .await
+        .map_err(RowOpError::Other)
+}
+
 async fn cell_update_inner(
     state: &Arc<AppState>,
     lease: &mut Lease,
@@ -136,15 +164,17 @@ async fn cell_update_inner(
 ) -> Result<i64, RowOpError> {
     let database = request.database.clone();
     let table = request.table.clone();
-    let row_key = load_row_key(state, lease, &database, &table)
-        .await
-        .map_err(RowOpError::Other)?;
-    check_row_key(row_key.as_ref(), &request.primary_key).map_err(RowOpError::Other)?;
+    let row_key = checked_row_key(state, lease, &database, &table, &request.primary_key).await?;
     let mut columns: Vec<String> = vec![request.column.clone()];
-    columns.extend(request.primary_key.keys().cloned());
-    let data_types = column_data_types(state, lease, &database, &table, &columns)
-        .await
-        .map_err(RowOpError::Other)?;
+    let data_types = update_data_types(
+        state,
+        lease,
+        &database,
+        &table,
+        &request.primary_key,
+        &mut columns,
+    )
+    .await?;
     let new_value = coerce_binary(&request.new_value, data_types.get(&request.column));
     let primary_key = coerce_map(&request.primary_key, &data_types);
     let (where_clause, _) = build_where(&primary_key).map_err(RowOpError::Other)?;
@@ -217,18 +247,20 @@ async fn row_update_inner(
 ) -> Result<i64, RowOpError> {
     let database = request.database.clone();
     let table = request.table.clone();
-    let row_key = load_row_key(state, lease, &database, &table)
-        .await
-        .map_err(RowOpError::Other)?;
-    check_row_key(row_key.as_ref(), &request.primary_key).map_err(RowOpError::Other)?;
+    let row_key = checked_row_key(state, lease, &database, &table, &request.primary_key).await?;
     if request.updates.is_empty() {
         return Err(RowOpError::Other("No changes were supplied.".to_string()));
     }
     let mut columns: Vec<String> = request.updates.keys().cloned().collect();
-    columns.extend(request.primary_key.keys().cloned());
-    let data_types = column_data_types(state, lease, &database, &table, &columns)
-        .await
-        .map_err(RowOpError::Other)?;
+    let data_types = update_data_types(
+        state,
+        lease,
+        &database,
+        &table,
+        &request.primary_key,
+        &mut columns,
+    )
+    .await?;
     let updates = coerce_map(&request.updates, &data_types);
     let primary_key = coerce_map(&request.primary_key, &data_types);
     let (where_clause, _) = build_where(&primary_key).map_err(RowOpError::Other)?;
