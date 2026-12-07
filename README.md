@@ -52,7 +52,7 @@ the LDAP login redirect.
 ### Requirements
 
 - MySQL 8.0 or MariaDB 10.5 or newer for the databases you connect to
-- macOS or Linux for the server
+- macOS, Linux, or Windows for the server
 - No Python, no Docker, no JVM
 
 ## Usage

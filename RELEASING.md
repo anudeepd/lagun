@@ -26,6 +26,7 @@ binary and wheel built from the dispatched commit.
 | `aarch64-unknown-linux-gnu` | `ubuntu-24.04-arm` |
 | `aarch64-apple-darwin` | `macos-15` |
 | `x86_64-apple-darwin` | `macos-15-intel` |
+| `x86_64-pc-windows-msvc` | `windows-2025` |
 
 Each wheel installs into a fresh virtual environment and is tested twice: once
 without LDAP and once with an LDAP config that must redirect to the login page.
