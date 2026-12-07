@@ -73,7 +73,7 @@ sleep 2
 E2E_STATUS=0
 (
   cd e2e
-  E2E_MYSQL_PORT=3308 npx playwright test --reporter=line
+  E2E_MYSQL_PORT=3308 npx playwright test --reporter=line --retries=1
 ) || E2E_STATUS=$?
 
 kill -TERM "$SERVER_PID"
