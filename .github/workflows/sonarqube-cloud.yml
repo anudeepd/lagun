@@ -99,6 +99,7 @@ jobs:
         uses: SonarSource/sonarqube-scan-action@v7
         with:
           skipSignatureVerification: false
+          args: -Dsonar.rust.lcov.reportPaths=${{ github.workspace }}/coverage/rust-lcov.info
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
