@@ -114,5 +114,7 @@ mkdir -p coverage
   -instr-profile="$TARGET/combined.profdata" \
   -ignore-filename-regex="$IGNORE" \
   -format=lcov > coverage/rust.lcov
-echo "wrote coverage/rust-summary.txt and coverage/rust.lcov"
+node "$ROOT/scripts/rust-coverage-summary.mjs" coverage/rust.lcov \
+  | tee coverage/rust-executable-summary.txt
+echo "wrote coverage/rust-summary.txt, coverage/rust.lcov, and coverage/rust-executable-summary.txt"
 exit "$E2E_STATUS"

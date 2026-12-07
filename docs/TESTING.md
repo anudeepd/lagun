@@ -76,9 +76,17 @@ Rust coverage, including live integration and Playwright backend paths:
 
 The script runs nightly branch instrumentation for unit and integration tests,
 then starts an instrumented release server for the Playwright suite. It writes
-`coverage/rust-summary.txt` and `coverage/rust.lcov`. It needs the nightly
-toolchain, `cargo-llvm-cov`, MariaDB, and installed frontend/e2e dependencies.
-The current combined run is 71.78% lines, 65.99% branches, and 70.14% functions.
+three files. `coverage/rust-summary.txt` is the raw `llvm-cov report` table.
+Its line total includes source lines with no execution counter, such as closing
+braces and multi-line macro arguments, so it is not the coverage gate.
+`coverage/rust.lcov` is the raw lcov export. `coverage/rust-executable-summary.txt`
+counts only instrumented `DA` lines and `BRDA` branches and is the number to
+watch. It needs the nightly toolchain, `cargo-llvm-cov`, MariaDB, and installed
+frontend/e2e dependencies.
+
+The current combined run is 99.50% executable lines (10,207 / 10,258), 97.02%
+executable branches (1,853 / 1,910), and 96.29% functions. The raw `llvm-cov`
+totals are 98.78% lines and 95.60% branches because of the uncounted lines.
 
 ## Running the full check
 
