@@ -7856,7 +7856,9 @@ async fn script_deadlines_are_checked_between_fast_statements() {
 #[ignore = "requires MariaDB on 127.0.0.1:3307"]
 async fn row_writes_cover_timeouts_no_keys_and_echo_limits() {
     require_mysql();
+    #[cfg(feature = "test-faults")]
     let marker_dir = tempfile::tempdir().unwrap();
+    #[cfg(feature = "test-faults")]
     let deadline_marker = marker_dir.path().join("deadline");
     let server = TestServer::start_with(
         None,
@@ -7866,6 +7868,7 @@ async fn row_writes_cover_timeouts_no_keys_and_echo_limits() {
         // worst-case latency while staying below the triggers' 3-second sleep.
         &[
             ("LAGUN_QUERY_MAX_RUNTIME_SECONDS", "1.0"),
+            #[cfg(feature = "test-faults")]
             (
                 "LAGUN_TEST_DELETE_DEADLINE_MARKER",
                 deadline_marker.to_str().unwrap(),
@@ -8171,6 +8174,7 @@ async fn row_writes_cover_timeouts_no_keys_and_echo_limits() {
         marker_rows.starts_with(&[json!([0]), json!([1])]),
         "{markers}"
     );
+    // Only a server built with test-faults writes the branch marker.
     #[cfg(feature = "test-faults")]
     assert!(
         deadline_marker.exists(),
