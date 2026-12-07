@@ -11,6 +11,8 @@ pub mod connections;
 pub mod crypto;
 pub mod db;
 pub mod error;
+#[cfg(feature = "ldap")]
+pub mod ldap_gate;
 pub mod middleware;
 pub mod models;
 pub mod presence;

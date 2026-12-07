@@ -26,6 +26,14 @@ impl Identity {
         Self::default()
     }
 
+    #[cfg(feature = "ldap")]
+    pub fn from_auth_user(user: &ldapgate::AuthUser, admin: bool) -> Self {
+        Self {
+            username: Some(user.username.clone()),
+            admin,
+        }
+    }
+
     pub fn require_username(&self) -> Result<&str, ApiError> {
         self.username
             .as_deref()
@@ -587,6 +595,7 @@ mod tests {
             user_header: "x-forwarded-user".into(),
             admin_users: vec!["admin".into()],
             connections_config: None,
+            proxy_mode: true,
         }
     }
 

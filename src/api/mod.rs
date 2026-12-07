@@ -215,6 +215,13 @@ pub fn router(state: Arc<AppState>) -> Router {
         .layer(axum_middleware::from_fn(middleware::security_headers))
         .layer(axum_middleware::from_fn(middleware::request_id))
         .layer(CompressionLayer::new().compress_when(SizeAbove::new(1024)));
+    #[cfg(feature = "ldap")]
+    if let Some(auth) = state.ldap_auth.clone() {
+        router = router.layer(axum_middleware::from_fn_with_state(
+            auth,
+            ldapgate::middleware,
+        ));
+    }
     if std::env::var_os("LAGUN_DEV").is_some() {
         router = router.layer(
             CorsLayer::new()

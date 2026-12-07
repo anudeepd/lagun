@@ -31,6 +31,11 @@ jobs:
       - name: Check LDAP feature
         run: cargo check --features ldap
 
+      - name: LDAP feature tests
+        run: |
+          cargo test --features ldap --lib
+          cargo test --features ldap,test-faults --test integration embedded_ldap_login_and_admin_policy_are_live -- --ignored
+
       - name: Unit tests
         run: cargo test
 

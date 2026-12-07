@@ -18,7 +18,7 @@ bounded MySQL pools, streaming import and export, and no Python runtime.
 - **Import and export** for CSV and SQL, streamed with bounded memory
 - **Large write scripts** with validation, one transaction, and rollback
 - **Query history, bookmarks, and workspace presence**
-- **LDAP/AD authentication** through [LDAPGate](https://github.com/anudeepd/ldapgate) in reverse-proxy mode
+- **LDAP/AD authentication** through [LDAPGate](https://github.com/anudeepd/ldapgate), embedded with the `ldap` feature or in reverse-proxy mode
 - **One binary** with the SPA embedded, a 15 MB file on macOS and Linux
 
 ## Install
@@ -109,6 +109,7 @@ resolved once and never change while the process runs.
 | `LAGUN_LDAP_CONFIG` | unset | Same as `--ldap-config` |
 | `LAGUN_ADMIN_USERS` | unset | Same as repeated `--admin-user` |
 | `LAGUN_CONNECTIONS_CONFIG` | unset | Same as `--connections-config` |
+| `LAGUN_LDAP_PROXY_MODE` | unset | Keep the standalone-proxy header mode instead of embedding LDAPGate |
 | `LAGUN_TRUSTED_PROXIES` | `127.0.0.0/8,::1/128` | Peers allowed to inject the LDAP user header |
 | `LAGUN_AUTH_USER_HEADER` | `X-Forwarded-User` | Header LDAPGate injects |
 | `LAGUN_LDAP_IDLE_TIMEOUT` | from LDAP YAML | Reported to the SPA; normally set by LDAPGate's config |
@@ -157,32 +158,39 @@ branch.
 
 ## LDAP authentication
 
-Lagun no longer embeds LDAPGate as Python middleware. Run LDAPGate in its
-standalone reverse-proxy mode in front of Lagun.
+Build with the `ldap` feature to embed the shared LDAPGate middleware. The same
+`ldapgate.yaml` works in embedded and standalone-proxy deployments.
 
 ```bash
-ldapgate serve --config /etc/lagun/ldapgate.yaml
+cargo build --release --features ldap
 lagun serve --host 127.0.0.1 --port 8080 \
   --ldap-config /etc/lagun/ldapgate.yaml \
   --admin-user alice
 ```
 
-LDAPGate listens on its configured port, checks the session cookie, and injects
-`X-Forwarded-User` to the backend. Lagun accepts that header only from a peer in
-`LAGUN_TRUSTED_PROXIES`. If the proxy is on another host, set the CIDR.
+LDAPGate owns `/_auth/login` and `/_auth/logout`, issues the signed
+`lagun_session` cookie, and injects the authenticated user before Lagun
+handlers run. `/healthz`, `/readyz`, the favicon, and the third-party license
+file stay public. Use `LAGUN_LDAP_PROXY_MODE=1` to keep the older
+standalone-reverse-proxy mode:
 
 ```bash
-LAGUN_TRUSTED_PROXIES=10.0.0.0/8,192.168.1.10/32
+ldapgate serve --config /etc/lagun/ldapgate.yaml
+LAGUN_LDAP_PROXY_MODE=1 LAGUN_TRUSTED_PROXIES=10.0.0.0/8 \
+  lagun serve --ldap-config /etc/lagun/ldapgate.yaml --admin-user alice
 ```
+
+Proxy mode accepts `X-Forwarded-User` only from `LAGUN_TRUSTED_PROXIES`; the
+embedded build uses LDAPGate sessions instead.
 
 The admin console edits `ldap.allowed_users` in the LDAPGate YAML atomically.
 It writes a `.bak-*` file next to the config, replaces the file with `rename`,
 and rejects a mutation whose expected fingerprint is stale. Administrator names
 come from `--admin-user`/`LAGUN_ADMIN_USERS` and cannot be removed through the
-console. LDAPGate reads the file at startup, so restart or reload it after a
-change. Its signed cookies live in the proxy process, so Lagun reports
-`revoked_sessions: 0`; rotate the proxy session secret or wait for the cookie
-lifetime to end when a user must be cut off immediately.
+console. In embedded mode the new allowlist applies to the running directory
+without a restart, `restart_required` is false, and removing a user revokes the
+sessions LDAPGate tracks for that identity. Proxy mode still needs a proxy
+reload and reports `revoked_sessions: 0`.
 
 Connection backup export and import are refused in LDAP mode.
 
@@ -216,8 +224,9 @@ connections:
   If the keyring is unavailable, the fallback file is used.
 - Set `LAGUN_DISABLE_KEYRING=1` on headless hosts where keyring access would
   block, and keep the key file stable.
-- In-process LDAPGate middleware is gone. Use the proxy mode above and update
-  your deployment before switching binaries.
+- In-process LDAPGate is back behind the optional `ldap` feature. Build with
+  `--features ldap` for embedded sessions, or set `LAGUN_LDAP_PROXY_MODE=1` to
+  keep the standalone proxy mode above.
 - Multi-statement input on `POST /query` is rejected instead of silently running
   only the first statement. The SPA already splits scripts before sending them.
 - `--reload` is accepted but ignored. Use `cargo watch` or restart the process.

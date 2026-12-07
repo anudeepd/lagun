@@ -54,6 +54,12 @@ impl TestServer {
             .stderr(Stdio::null());
         if let Some(config) = ldap_config {
             command.arg("--ldap-config").arg(config);
+            if !extra_env
+                .iter()
+                .any(|(key, _)| *key == "LAGUN_TEST_LDAP_EMBEDDED")
+            {
+                command.env("LAGUN_LDAP_PROXY_MODE", "1");
+            }
         }
         if let Some(config) = connections_config {
             command.arg("--connections-config").arg(config);
@@ -711,6 +717,174 @@ async fn config_backup_round_trip_between_servers() {
     assert_eq!(sessions[0]["name"], session_name);
 }
 
+#[cfg(all(feature = "ldap", feature = "test-faults"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "embedded LDAP config validation"]
+async fn embedded_ldap_login_and_admin_policy_are_live() {
+    let directory = tempfile::tempdir().expect("ldap temp");
+    let config_path = directory.path().join("ldapgate.yaml");
+    std::fs::write(
+        &config_path,
+        r#"ldap:
+  url: ldaps://ldap.example.com:636
+  bind_dn: cn=svc,dc=example,dc=com
+  bind_password: secret
+  base_dn: dc=example,dc=com
+  user_filter: "(uid={username})"
+  allowed_users: [alice, bob, carol]
+proxy:
+  secret_key: "p8Kq2vN7xR4mT9wY6cJ3hF5sD1aL0zB8"
+  secure_cookies: false
+  idle_timeout: 600
+  session_ttl: 3600
+  static_paths: ["/healthz"]
+"#,
+    )
+    .expect("write ldap config");
+    let server = TestServer::start_with(
+        Some(&config_path),
+        &["bob"],
+        None,
+        &[
+            ("LAGUN_TEST_LDAP_EMBEDDED", "1"),
+            (
+                "LAGUN_TEST_LDAP_STATIC_USERS",
+                "alice:secret,bob:secret,carol:secret",
+            ),
+        ],
+    )
+    .await;
+    let client = server.client();
+    let sessions = format!("{}/api/v1/sessions", server.base);
+
+    let public = client
+        .get(format!("{}/healthz", server.base))
+        .send()
+        .await
+        .expect("public health");
+    assert_eq!(public.status().as_u16(), 200);
+
+    let anonymous = client
+        .get(&sessions)
+        .header("accept", "application/json")
+        .send()
+        .await
+        .expect("anonymous api");
+    assert_eq!(anonymous.status().as_u16(), 401);
+
+    let alice = client
+        .get(&sessions)
+        .basic_auth("alice", Some("secret"))
+        .send()
+        .await
+        .expect("basic alice");
+    assert_eq!(alice.status().as_u16(), 200);
+
+    let alice_admin = client
+        .get(format!("{}/api/v1/admin/overview", server.base))
+        .basic_auth("alice", Some("secret"))
+        .send()
+        .await
+        .expect("basic alice admin");
+    assert_eq!(alice_admin.status().as_u16(), 403);
+
+    let users = client
+        .get(format!("{}/api/v1/admin/users", server.base))
+        .basic_auth("bob", Some("secret"))
+        .send()
+        .await
+        .expect("basic bob admin")
+        .json::<Value>()
+        .await
+        .expect("admin users json");
+    assert_eq!(users["fingerprint"].as_str().map(str::len), Some(64));
+
+    let added = client
+        .post(format!("{}/api/v1/admin/users", server.base))
+        .basic_auth("bob", Some("secret"))
+        .json(&json!({"username": "dave"}))
+        .send()
+        .await
+        .expect("add dave")
+        .json::<Value>()
+        .await
+        .expect("add dave json");
+    assert_eq!(added["restart_required"], false, "{added}");
+    let text = std::fs::read_to_string(&config_path).expect("read policy");
+    assert!(text.contains("dave"), "{text}");
+
+    // Sign carol in through the embedded login page and keep the cookie.
+    let page = client
+        .get(format!("{}/_auth/login", server.base))
+        .header("accept", "text/html")
+        .send()
+        .await
+        .expect("login page")
+        .text()
+        .await
+        .expect("login page body");
+    let csrf = page
+        .split("name=\"csrf_token\" value=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("csrf token");
+    let no_redirect = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("no-redirect client");
+    let login = no_redirect
+        .post(format!("{}/_auth/login", server.base))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("origin", &server.base)
+        .header("referer", format!("{}/_auth/login", server.base))
+        .body(format!(
+            "csrf_token={csrf}&redirect=%2F&username=carol&password=secret"
+        ))
+        .send()
+        .await
+        .expect("login");
+    assert!(login.status().is_redirection(), "{}", login.status());
+    let cookie = login
+        .headers()
+        .get("set-cookie")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .expect("session cookie")
+        .to_string();
+    let carol = client
+        .get(&sessions)
+        .header("accept", "application/json")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .expect("carol session");
+    assert_eq!(carol.status().as_u16(), 200);
+
+    let removed = client
+        .delete(format!("{}/api/v1/admin/users/carol", server.base))
+        .basic_auth("bob", Some("secret"))
+        .send()
+        .await
+        .expect("remove carol")
+        .json::<Value>()
+        .await
+        .expect("remove carol json");
+    assert_eq!(removed["restart_required"], false, "{removed}");
+    assert!(
+        removed["revoked_sessions"].as_i64().unwrap_or(0) >= 1,
+        "{removed}"
+    );
+
+    let revoked = client
+        .get(&sessions)
+        .header("accept", "application/json")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .expect("revoked session");
+    assert_eq!(revoked.status().as_u16(), 401);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires MariaDB on 127.0.0.1:3307"]
 async fn ldap_mode_trusts_only_the_proxy_and_edits_the_allowlist() {
@@ -855,6 +1029,25 @@ async fn ldap_mode_trusts_only_the_proxy_and_edits_the_allowlist() {
         .await
         .expect("export");
     assert_eq!(export.status(), 403);
+
+    // A policy file that disappears between startup and a mutation reports an
+    // unavailable store instead of panicking.
+    std::fs::remove_file(&config_path).expect("remove policy");
+    let missing_add = client
+        .post(format!("{}/api/v1/admin/users", server.base))
+        .header("x-forwarded-user", "bob")
+        .json(&json!({"username": "eve"}))
+        .send()
+        .await
+        .expect("missing policy add");
+    assert_eq!(missing_add.status(), 503);
+    let missing_remove = client
+        .delete(format!("{}/api/v1/admin/users/alice", server.base))
+        .header("x-forwarded-user", "bob")
+        .send()
+        .await
+        .expect("missing policy remove");
+    assert_eq!(missing_remove.status(), 503);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7137,7 +7330,8 @@ async fn cli_commands_reject_bad_arguments_and_read_audit_events() {
         .args(["serve", "--ldap-config", good_ldap.to_str().unwrap()])
         .arg("--connections-config")
         .arg(&bad_connections)
-        .arg("--no-open");
+        .arg("--no-open")
+        .env("LAGUN_LDAP_PROXY_MODE", "1");
     env(&mut command);
     let output = command.output().expect("bad connections config");
     assert_eq!(output.status.code(), Some(1));

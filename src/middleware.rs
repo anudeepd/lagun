@@ -41,20 +41,9 @@ pub async fn audit_middleware(
     let identity = if public_probe {
         Identity::local()
     } else {
-        match &state.ldap {
-            Some(ldap) => match peer {
-                Some(peer) => match ldap.authenticate(request.headers(), peer) {
-                    Ok(identity) => identity,
-                    Err(error) => return error.into_response(),
-                },
-                None => {
-                    return ApiError::forbidden(
-                        "Requests must come through the configured LDAP proxy",
-                    )
-                    .into_response();
-                }
-            },
-            None => Identity::local(),
+        match request_identity(&state, &request, peer) {
+            Ok(identity) => identity,
+            Err(error) => return error.into_response(),
         }
     };
     request.extensions_mut().insert(identity.clone());
@@ -111,6 +100,33 @@ pub async fn audit_middleware(
         });
     }
     response
+}
+
+fn request_identity(
+    state: &AppState,
+    request: &Request,
+    peer: Option<std::net::IpAddr>,
+) -> Result<Identity, ApiError> {
+    #[cfg(feature = "ldap")]
+    if let Some(user) = request.extensions().get::<ldapgate::AuthUser>() {
+        return Ok(Identity::from_auth_user(
+            user,
+            state.is_admin_user(&user.username),
+        ));
+    }
+    #[cfg(feature = "ldap")]
+    if state.ldap_auth.is_some() {
+        return Err(ApiError::unauthorized("Authentication required"));
+    }
+    match &state.ldap {
+        Some(ldap) => match peer {
+            Some(peer) => ldap.authenticate(request.headers(), peer),
+            None => Err(ApiError::forbidden(
+                "Requests must come through the configured LDAP proxy",
+            )),
+        },
+        None => Ok(Identity::local()),
+    }
 }
 
 fn is_json(headers: &axum::http::HeaderMap) -> bool {
@@ -454,6 +470,7 @@ mod tests {
             import_max_statement_bytes: 1024,
             allowed_db_hosts: Vec::new(),
             ldap: Some(LdapConfig {
+                proxy_mode: true,
                 config_path: ldap_path,
                 trusted_proxies: vec!["127.0.0.0/8".parse().unwrap()],
                 user_header: "x-forwarded-user".into(),

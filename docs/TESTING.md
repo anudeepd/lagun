@@ -84,9 +84,9 @@ counts only instrumented `DA` lines and `BRDA` branches and is the number to
 watch. It needs the nightly toolchain, `cargo-llvm-cov`, MariaDB, and installed
 frontend/e2e dependencies.
 
-The current combined run is 100.00% executable lines (10,212 / 10,212), 100.00%
-executable branches (1,868 / 1,868), and 98.10% functions. The raw `llvm-cov`
-totals are 99.43% lines and 98.46% branches because of the uncounted lines.
+The current combined run is 100.00% executable lines (10,249 / 10,249), 100.00%
+executable branches (1,868 / 1,868), and 98.12% functions. The raw `llvm-cov`
+totals are 99.46% lines and 98.46% branches because of the uncounted lines.
 Coverage builds exclude test modules and a small set of boundary adapters that
 only fail on OS or protocol errors the tests cannot force.
 

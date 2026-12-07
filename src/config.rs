@@ -73,9 +73,9 @@ pub struct CryptoConfig {
     pub disable_keyring: bool,
 }
 
-/// LDAP deployment metadata. Authentication itself is done by LDAPGate in
-/// standalone proxy mode; this process only consumes the identity header it
-/// injects and, for administrators, edits the shared YAML allowlist.
+/// LDAP deployment metadata. With the `ldap` feature the server embeds the
+/// shared LDAPGate middleware. Set `LAGUN_LDAP_PROXY_MODE` to keep the older
+/// standalone-proxy header mode.
 #[derive(Debug, Clone)]
 pub struct LdapConfig {
     pub config_path: PathBuf,
@@ -83,6 +83,7 @@ pub struct LdapConfig {
     pub user_header: String,
     pub admin_users: Vec<String>,
     pub connections_config: Option<PathBuf>,
+    pub proxy_mode: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -210,6 +211,7 @@ impl Config {
                     user_header: user_header.to_ascii_lowercase(),
                     admin_users,
                     connections_config: existing_path("LAGUN_CONNECTIONS_CONFIG"),
+                    proxy_mode: env_bool("LAGUN_LDAP_PROXY_MODE"),
                 })
             })
             .transpose()?;
@@ -561,6 +563,7 @@ mod tests {
         guard.set("LAGUN_AUTH_USER_HEADER", "  X-User  ");
         guard.set("LAGUN_TRUSTED_PROXIES", "10.0.0.0/8");
         guard.set("LAGUN_CONNECTIONS_CONFIG", "~/connections.yaml");
+        guard.set("LAGUN_LDAP_PROXY_MODE", "1");
         guard.set("LAGUN_STATIC_DIR", static_dir.to_str().unwrap());
         guard.set("LAGUN_LOG_FILE", "~/lagun.log");
         guard.set("LAGUN_DEV", "1");
@@ -600,6 +603,7 @@ mod tests {
         );
         assert_eq!(ldap.trusted_proxies.len(), 1);
         assert_eq!(ldap.connections_config, Some(home.join("connections.yaml")));
+        assert!(ldap.proxy_mode);
 
         // A static path that is a file is ignored.
         let file = directory.path().join("static.txt");

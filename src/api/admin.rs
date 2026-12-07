@@ -173,6 +173,10 @@ pub async fn add_user(
         return Err(ApiError::unprocessable("expected_fingerprint is too long"));
     }
     let policy = ldap.policy.clone();
+    let policy_path = ldap.policy.path().map_err(policy_error)?.to_path_buf();
+    let original = tokio::fs::read(&policy_path)
+        .await
+        .map_err(|error| ApiError::service_unavailable(error.to_string()))?;
     let username_for_policy = username.clone();
     let expected = payload.expected_fingerprint.clone();
     let mutation = tokio::task::spawn_blocking(move || {
@@ -182,14 +186,14 @@ pub async fn add_user(
     .await
     .map_err(|error| ApiError::internal(error.to_string()))?
     .map_err(policy_error)?;
+    apply_live_policy(&state, &policy_path, &original, &mutation.allowed_users).await?;
     ldap.apply_mutation(mutation.allowed_users, mutation.fingerprint.clone());
+    state.restore_ldap_user(&username);
     Ok(Json(AdminUserAddResult {
         ok: true,
         username,
         policy_state: "allowed".to_string(),
-        // The allowlist file is read by the standalone LDAPGate process. It
-        // must reload or restart before the new user can log in.
-        restart_required: true,
+        restart_required: !state.ldap_embedded(),
         fingerprint: mutation.fingerprint,
     }))
 }
@@ -218,6 +222,10 @@ pub async fn remove_user(
         .as_ref()
         .and_then(|Json(payload)| payload.expected_fingerprint.as_deref());
     let policy = ldap.policy.clone();
+    let policy_path = ldap.policy.path().map_err(policy_error)?.to_path_buf();
+    let original = tokio::fs::read(&policy_path)
+        .await
+        .map_err(|error| ApiError::service_unavailable(error.to_string()))?;
     let username_for_policy = username.clone();
     let expected = expected.map(str::to_string);
     let mutation = tokio::task::spawn_blocking(move || {
@@ -227,15 +235,43 @@ pub async fn remove_user(
     .await
     .map_err(|error| ApiError::internal(error.to_string()))?
     .map_err(policy_error)?;
+    apply_live_policy(&state, &policy_path, &original, &mutation.allowed_users).await?;
     ldap.apply_mutation(mutation.allowed_users, mutation.fingerprint.clone());
+    let revoked_sessions = state.revoke_ldap_sessions(&username);
     Ok(Json(AdminUserRemovalResult {
         ok: true,
         username,
         policy_state: "removed".to_string(),
-        restart_required: true,
-        revoked_sessions: 0,
+        restart_required: !state.ldap_embedded(),
+        revoked_sessions: revoked_sessions as i64,
         fingerprint: mutation.fingerprint,
     }))
+}
+
+#[cfg(feature = "ldap")]
+async fn apply_live_policy(
+    state: &AppState,
+    policy_path: &std::path::Path,
+    original: &[u8],
+    allowed: &[String],
+) -> Result<(), ApiError> {
+    if let Err(error) = state.apply_ldap_allowlist(allowed) {
+        let _ = tokio::fs::write(policy_path, original).await;
+        return Err(ApiError::service_unavailable(format!(
+            "LDAP configuration could not be applied live: {error}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "ldap"))]
+async fn apply_live_policy(
+    _state: &AppState,
+    _policy_path: &std::path::Path,
+    _original: &[u8],
+    _allowed: &[String],
+) -> Result<(), ApiError> {
+    Ok(())
 }
 
 pub async fn activity(

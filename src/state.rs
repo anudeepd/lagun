@@ -28,6 +28,8 @@ pub struct AppState {
     pub analyze_cache: parking_lot::Mutex<HashMap<(String, String, String), Instant>>,
     pub audit: Arc<AuditSink>,
     pub ldap: Option<Arc<LdapRuntime>>,
+    #[cfg(feature = "ldap")]
+    pub ldap_auth: Option<ldapgate::AuthState>,
     pub ready: AtomicBool,
     pub started: Instant,
     reaper: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -52,6 +54,18 @@ impl AppState {
                 )
             })?),
             None => None,
+        };
+        #[cfg(feature = "ldap")]
+        let ldap_auth = match &config.ldap {
+            Some(ldap_config) if !ldap_config.proxy_mode => {
+                Some(crate::ldap_gate::build_auth(ldap_config).map_err(|error| {
+                    anyhow::anyhow!(
+                        "Invalid LAGUN_LDAP_CONFIG at {}: {error:#}",
+                        ldap_config.config_path.display()
+                    )
+                })?)
+            }
+            _ => None,
         };
         if let Some(ldap_config) = &config.ldap {
             crate::connections::sync_connections_config(
@@ -110,6 +124,8 @@ impl AppState {
             analyze_cache: parking_lot::Mutex::new(HashMap::new()),
             audit,
             ldap,
+            #[cfg(feature = "ldap")]
+            ldap_auth,
             ready: AtomicBool::new(true),
             started: Instant::now(),
             reaper: parking_lot::Mutex::new(Some(reaper)),
@@ -123,6 +139,58 @@ impl AppState {
 
     pub fn ldap_enabled(&self) -> bool {
         self.ldap.is_some()
+    }
+
+    pub fn ldap_embedded(&self) -> bool {
+        #[cfg(feature = "ldap")]
+        {
+            self.ldap_auth.is_some()
+        }
+        #[cfg(not(feature = "ldap"))]
+        {
+            false
+        }
+    }
+
+    #[cfg(feature = "ldap")]
+    pub fn is_admin_user(&self, username: &str) -> bool {
+        self.config.ldap.as_ref().is_some_and(|ldap| {
+            ldap.admin_users
+                .iter()
+                .any(|admin| admin.eq_ignore_ascii_case(username.trim()))
+        })
+    }
+
+    #[cfg(feature = "ldap")]
+    pub fn apply_ldap_allowlist(&self, users: &[String]) -> Result<(), String> {
+        if let Some(auth) = &self.ldap_auth {
+            auth.replace_allowed_users(users)
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub fn revoke_ldap_sessions(&self, username: &str) -> usize {
+        #[cfg(feature = "ldap")]
+        {
+            self.ldap_auth
+                .as_ref()
+                .map(|auth| auth.sessions().revoke_user(username))
+                .unwrap_or(0)
+        }
+        #[cfg(not(feature = "ldap"))]
+        {
+            let _ = username;
+            0
+        }
+    }
+
+    pub fn restore_ldap_user(&self, username: &str) {
+        #[cfg(feature = "ldap")]
+        if let Some(auth) = &self.ldap_auth {
+            auth.sessions().clear_user_revocation(username);
+        }
+        let _ = username;
     }
 
     pub async fn shutdown(&self) {
