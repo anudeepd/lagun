@@ -196,6 +196,23 @@ fn load_keyring_key_with(
     }
 }
 
+#[cfg(feature = "test-faults")]
+fn wait_for_fault_hook_release(variable: &str) {
+    let Ok(signal) = std::env::var(variable) else {
+        return;
+    };
+    let signal = std::path::PathBuf::from(signal);
+    std::fs::create_dir(&signal).expect("create fault hook signal");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while signal.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "fault hook {variable} timed out"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 fn read_or_create_key_file(path: &Path) -> std::io::Result<String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -210,6 +227,8 @@ fn read_or_create_key_file(path: &Path) -> std::io::Result<String> {
         Ok(None) => {
             // An empty key file cannot be used. Remove it so the create path
             // below can install a fresh key.
+            #[cfg(feature = "test-faults")]
+            wait_for_fault_hook_release("LAGUN_TEST_KEY_FILE_REMOVE_RACE_RENDEZVOUS");
             #[cfg(feature = "test-faults")]
             if let Ok(millis) = std::env::var("LAGUN_TEST_KEY_FILE_REMOVE_RACE_MS")
                 && let Ok(millis) = millis.parse::<u64>()
@@ -231,6 +250,8 @@ fn read_or_create_key_file(path: &Path) -> std::io::Result<String> {
     {
         std::thread::sleep(std::time::Duration::from_millis(millis));
     }
+    #[cfg(feature = "test-faults")]
+    wait_for_fault_hook_release("LAGUN_TEST_KEY_FILE_RACE_RENDEZVOUS");
     let generated = Fernet::generate_key();
     match create_key_file(path, &generated) {
         Ok(()) => Ok(generated),
@@ -720,6 +741,18 @@ mod tests {
     }
 
     #[cfg(feature = "test-faults")]
+    fn wait_for_fault_hook_signal(signal: &std::path::Path) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !signal.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "fault hook signal timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    #[cfg(feature = "test-faults")]
     #[test]
     #[serial]
     fn key_file_races_surface_errors_other_than_missing_or_existing() {
@@ -729,35 +762,41 @@ mod tests {
         // with an error other than NotFound.
         let remove_error = directory.path().join("remove-error.key");
         std::fs::write(&remove_error, "").unwrap();
-        unsafe { std::env::set_var("LAGUN_TEST_KEY_FILE_REMOVE_RACE_MS", "200") };
+        let remove_signal = directory.path().join("remove-signal");
+        unsafe { std::env::set_var("LAGUN_TEST_KEY_FILE_REMOVE_RACE_RENDEZVOUS", &remove_signal) };
         let replacer = {
             let path = remove_error.clone();
+            let signal = remove_signal.clone();
             std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                wait_for_fault_hook_signal(&signal);
                 std::fs::remove_file(&path).unwrap();
                 std::fs::create_dir(&path).unwrap();
+                std::fs::remove_dir(&signal).unwrap();
             })
         };
         assert!(read_or_create_key_file(&remove_error).is_err());
         replacer.join().unwrap();
-        unsafe { std::env::remove_var("LAGUN_TEST_KEY_FILE_REMOVE_RACE_MS") };
+        unsafe { std::env::remove_var("LAGUN_TEST_KEY_FILE_REMOVE_RACE_RENDEZVOUS") };
 
         // Removing the parent directory makes create_key_file fail with an
         // error other than AlreadyExists.
         let vanishing = directory.path().join("vanishing");
         std::fs::create_dir(&vanishing).unwrap();
         let create_error = vanishing.join("master.key");
-        unsafe { std::env::set_var("LAGUN_TEST_KEY_FILE_RACE_MS", "200") };
+        let create_signal = directory.path().join("create-signal");
+        unsafe { std::env::set_var("LAGUN_TEST_KEY_FILE_RACE_RENDEZVOUS", &create_signal) };
         let remover = {
             let parent = vanishing.clone();
+            let signal = create_signal.clone();
             std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                wait_for_fault_hook_signal(&signal);
                 std::fs::remove_dir(&parent).unwrap();
+                std::fs::remove_dir(&signal).unwrap();
             })
         };
         assert!(read_or_create_key_file(&create_error).is_err());
         remover.join().unwrap();
-        unsafe { std::env::remove_var("LAGUN_TEST_KEY_FILE_RACE_MS") };
+        unsafe { std::env::remove_var("LAGUN_TEST_KEY_FILE_RACE_RENDEZVOUS") };
     }
 
     #[test]
