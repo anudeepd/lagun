@@ -36,6 +36,8 @@ start() {
     fi
   fi
   mkdir -p "$RUN"
+  echo "private MariaDB user: $(id -un) $(id -u):$(id -g)"
+  ls -ld "$ROOT" "$ROOT/.dev" "$ROOT/.dev/mysql" "$DATA" || true
   "$SERVER" --no-defaults --datadir="$DATA" --port="$PORT" \
     --bind-address=127.0.0.1 --socket="$SOCKET" --pid-file="$PIDFILE" \
     --log-error="$LOG" --skip-name-resolve --max-connections=500 &

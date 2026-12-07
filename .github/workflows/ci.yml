@@ -21,6 +21,7 @@ jobs:
           sudo systemctl stop mariadb || true
           sudo systemctl stop apparmor || true
           sudo aa-teardown || true
+          sudo aa-status | head -20 || true
           sudo aa-complain /usr/sbin/mariadbd || true
           for profile in /etc/apparmor.d/usr.sbin.mariadbd /etc/apparmor.d/mariadbd; do
             if [ -f "$profile" ]; then
@@ -179,6 +180,7 @@ jobs:
           sudo systemctl stop mariadb || true
           sudo systemctl stop apparmor || true
           sudo aa-teardown || true
+          sudo aa-status | head -20 || true
           sudo aa-complain /usr/sbin/mariadbd || true
           for profile in /etc/apparmor.d/usr.sbin.mariadbd /etc/apparmor.d/mariadbd; do
             if [ -f "$profile" ]; then
