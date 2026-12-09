@@ -286,7 +286,10 @@ pub async fn import_config(
                 .unwrap_or(false),
             selected_databases,
         };
-        if !(1..=65535).contains(&session.port) || session.query_limit < 1 {
+        if !(1..=65535).contains(&session.port)
+            || session.query_limit < 1
+            || crate::db::net::require_host_allowed(&state.config, &session.host).is_err()
+        {
             skipped += 1;
             continue;
         }

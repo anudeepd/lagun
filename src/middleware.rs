@@ -57,24 +57,6 @@ pub async fn audit_middleware(
         .expect("request URI always has a path");
     let session_id = session_id_from_path(&path);
 
-    if identity.username.is_some() {
-        if path == "/api/v1/config/export" || path == "/api/v1/config/import" {
-            return ApiError::forbidden("Connection config import/export is disabled in LDAP mode")
-                .into_response();
-        }
-        if let Some(session_id) = &session_id {
-            match state
-                .store
-                .can_access_session(session_id, identity.username.as_deref().unwrap_or_default())
-                .await
-            {
-                Ok(true) => {}
-                Ok(false) => return ApiError::not_found("Session not found").into_response(),
-                Err(error) => return ApiError::internal_from(&error).into_response(),
-            }
-        }
-    }
-
     let should_audit = identity.username.is_some()
         && path.starts_with("/api/v1/")
         && !path.starts_with("/api/v1/presence")
@@ -86,7 +68,24 @@ pub async fn audit_middleware(
         (request, None)
     };
 
-    let response = next.run(request).await;
+    let response = if identity.username.is_none() {
+        next.run(request).await
+    } else if path == "/api/v1/config/export" || path == "/api/v1/config/import" {
+        ApiError::forbidden("Connection config import/export is disabled in LDAP mode")
+            .into_response()
+    } else if let Some(session_id) = &session_id {
+        match state
+            .store
+            .can_access_session(session_id, identity.username.as_deref().unwrap_or_default())
+            .await
+        {
+            Ok(true) => next.run(request).await,
+            Ok(false) => ApiError::not_found("Session not found").into_response(),
+            Err(error) => ApiError::internal_from(&error).into_response(),
+        }
+    } else {
+        next.run(request).await
+    };
 
     if should_audit {
         state.audit.record(AuditRecord {
@@ -270,7 +269,11 @@ pub async fn request_id(request: Request, next: Next) -> Response {
     response
 }
 
-pub async fn cross_site(request: Request, next: Next) -> Response {
+pub async fn cross_site(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+    next: Next,
+) -> Response {
     let method = request.method().clone();
     let path = request.uri().path().to_string();
     if matches!(
@@ -288,9 +291,13 @@ pub async fn cross_site(request: Request, next: Next) -> Response {
             .and_then(|value| value.to_str().ok());
         let rejected = match fetch_site {
             Some("same-origin") | Some("none") => false,
-            Some("same-site") => origin.is_some_and(|origin| !origin_allowed(&request, origin)),
+            Some("same-site") => {
+                origin.is_some_and(|origin| !origin_allowed(&request, origin, state.config.dev))
+            }
             Some(_) => true,
-            None => origin.is_some_and(|origin| !origin_allowed(&request, origin)),
+            None => {
+                origin.is_some_and(|origin| !origin_allowed(&request, origin, state.config.dev))
+            }
         };
         if rejected {
             return ApiError::forbidden("Cross-origin request rejected").into_response();
@@ -299,7 +306,7 @@ pub async fn cross_site(request: Request, next: Next) -> Response {
     next.run(request).await
 }
 
-fn origin_allowed(request: &Request, origin: &str) -> bool {
+fn origin_allowed(request: &Request, origin: &str, dev_mode: bool) -> bool {
     let mut allowed: Vec<String> = Vec::new();
     if let Some(host) = request
         .headers()
@@ -316,7 +323,7 @@ fn origin_allowed(request: &Request, origin: &str) -> bool {
         let first = forwarded.split(',').next().unwrap_or_default();
         allowed.push(first.trim().to_string());
     }
-    if std::env::var_os("LAGUN_DEV").is_some() {
+    if dev_mode {
         allowed.push("localhost:5173".to_string());
         allowed.push("127.0.0.1:5173".to_string());
     }
@@ -457,15 +464,16 @@ mod tests {
             .header("x-forwarded-host", "proxy.test, other")
             .body(Body::empty())
             .expect("request");
-        assert!(origin_allowed(&request, "http://example.test"));
-        assert!(origin_allowed(&request, "https://example.test:443"));
-        assert!(origin_allowed(&request, "http://proxy.test:80"));
-        assert!(!origin_allowed(&request, "http://other.test"));
-        assert!(!origin_allowed(&request, "not a url"));
-        assert!(!origin_allowed(&request, "mailto:user@example.test"));
+        assert!(origin_allowed(&request, "http://example.test", false));
+        assert!(origin_allowed(&request, "https://example.test:443", false));
+        assert!(origin_allowed(&request, "http://proxy.test:80", false));
+        assert!(!origin_allowed(&request, "http://other.test", false));
+        assert!(origin_allowed(&request, "http://localhost:5173", true));
+        assert!(!origin_allowed(&request, "not a url", false));
+        assert!(!origin_allowed(&request, "mailto:user@example.test", false));
 
         let bare = Request::builder().body(Body::empty()).expect("bare");
-        assert!(!origin_allowed(&bare, "http://example.test"));
+        assert!(!origin_allowed(&bare, "http://example.test", false));
     }
 
     #[test]
@@ -519,6 +527,40 @@ mod tests {
             .insert(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>().unwrap()));
         let response = router.clone().oneshot(request).await.unwrap();
         assert_eq!(response.status(), axum::http::StatusCode::OK);
+
+        let mut request = Request::builder()
+            .uri("/api/v1/config/export")
+            .method(Method::POST)
+            .header("x-forwarded-user", "alice")
+            .body(Body::empty())
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>().unwrap()));
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
+
+        let mut request = Request::builder()
+            .uri("/api/v1/sessions/missing")
+            .header("x-forwarded-user", "alice")
+            .body(Body::empty())
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>().unwrap()));
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
+
+        // Flush audit events before closing the store to prove rejected calls were recorded.
+        state.audit.shutdown().await;
+        let audit_rows = state
+            .store
+            .list_audit(Some("alice"), None, 10, None, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(audit_rows.len(), 2);
+        assert_eq!(audit_rows[0].status_code, 404);
+        assert_eq!(audit_rows[1].status_code, 403);
 
         // A store failure while checking session ownership becomes a 500.
         state.store.close().await;
@@ -741,6 +783,12 @@ mod tests {
 
     #[tokio::test]
     async fn cross_site_rejects_writes_from_foreign_origins() {
+        let directory = tempfile::tempdir().unwrap();
+        let ldap_path = directory.path().join("ldapgate.yaml");
+        std::fs::write(&ldap_path, "ldap:\n  allowed_users:\n    - alice\n").unwrap();
+        let state = AppState::new(test_config(&directory, ldap_path, true))
+            .await
+            .unwrap();
         let router = axum::Router::new()
             .route(
                 "/api/v1/thing",
@@ -750,7 +798,10 @@ mod tests {
                 "/healthz",
                 axum::routing::get(|| async { "ok" }).post(|| async { "ok" }),
             )
-            .layer(axum::middleware::from_fn(cross_site));
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                cross_site,
+            ));
 
         let request = |method: Method, path: &str, headers: Vec<(&str, &str)>| {
             let mut builder = Request::builder().method(method).uri(path);
@@ -846,5 +897,6 @@ mod tests {
             let response = router.clone().oneshot(request).await.unwrap();
             assert_eq!(response.status().as_u16(), status);
         }
+        state.shutdown().await;
     }
 }

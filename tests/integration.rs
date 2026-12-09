@@ -715,6 +715,33 @@ async fn config_backup_round_trip_between_servers() {
         .await
         .expect("target json");
     assert_eq!(sessions[0]["name"], session_name);
+
+    let restricted = TestServer::start_with(
+        None,
+        &[],
+        None,
+        &[("LAGUN_ALLOWED_DB_HOSTS", "db.other.example")],
+    )
+    .await;
+    let rejected_import = restricted
+        .client()
+        .post(format!("{}/api/v1/config/import", restricted.base))
+        .multipart(
+            reqwest::multipart::Form::new()
+                .part(
+                    "file",
+                    reqwest::multipart::Part::bytes(bytes.to_vec()).file_name("backup.json"),
+                )
+                .text("passphrase", "backup-pass"),
+        )
+        .send()
+        .await
+        .expect("restricted import config")
+        .json::<Value>()
+        .await
+        .expect("restricted import json");
+    assert_eq!(rejected_import["imported"], 0, "{rejected_import}");
+    assert_eq!(rejected_import["skipped"], 1, "{rejected_import}");
 }
 
 #[cfg(all(feature = "ldap", feature = "test-faults"))]

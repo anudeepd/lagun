@@ -8,10 +8,9 @@ const TARGET_VERBS: [&str; 10] = [
     "INSERT", "UPDATE", "DELETE", "REPLACE", "MERGE", "CREATE", "DROP", "ALTER", "TRUNCATE",
     "RENAME",
 ];
-const TABLE_REF_KEYWORDS: [&str; 20] = [
+const TABLE_REF_KEYWORDS: [&str; 19] = [
     "FROM",
     "JOIN",
-    "FROM",
     "INTO",
     "UPDATE",
     "TABLE",
@@ -267,20 +266,20 @@ pub fn unwrap_executable_comments(sql: &str) -> String {
             while end + 1 < bytes.len() && !(bytes[end] == b'*' && bytes[end + 1] == b'/') {
                 end += 1;
             }
-            end = (end + 2).min(bytes.len());
+            let closed = end + 1 < bytes.len();
+            end = if closed { end + 2 } else { bytes.len() };
             if executable {
                 // Blank `/*!` plus the optional version number, keep the body,
-                // and blank the closing `*/`. The body stays live SQL.
-                // The `!` was checked by the `executable` branch above.
-                let mut body = index + 3;
-                // The closing `*` always stops this scan; the comment was
-                // already matched, so the index stays in bounds.
-                while bytes[body].is_ascii_digit() || bytes[body] == b' ' {
+                // and blank the closing `*/` when present.
+                let mut body = (index + 3).min(end);
+                while body < end && (bytes[body].is_ascii_digit() || bytes[body] == b' ') {
                     body += 1;
                 }
                 blank(&mut output, start, body);
-                let close = end.saturating_sub(2);
-                blank(&mut output, close, end);
+                if closed {
+                    let close = end.saturating_sub(2);
+                    blank(&mut output, close, end);
+                }
             } else {
                 blank(&mut output, start, end);
             }
@@ -1110,9 +1109,14 @@ mod tests {
             unwrap_executable_comments("/* regular */ SELECT 2").trim(),
             "SELECT 2"
         );
-        // An executable comment without a closing marker loses its final two
-        // bytes (treated as the absent marker); it still yields a live token.
-        assert_eq!(unwrap_executable_comments("/*!SELECT 1").trim(), "SELECT");
+        // Unterminated executable comments keep their body without panicking.
+        assert_eq!(unwrap_executable_comments("/*!").trim(), "");
+        assert_eq!(unwrap_executable_comments("/*!50000").trim(), "");
+        assert_eq!(
+            unwrap_executable_comments("/*!50000 SELECT 1").trim(),
+            "SELECT 1"
+        );
+        assert_eq!(unwrap_executable_comments("/*!SELECT 1").trim(), "SELECT 1");
         // Backslash escapes keep the closing quote inside the string.
         assert_eq!(
             unwrap_executable_comments("'a\\'-- b'").trim(),

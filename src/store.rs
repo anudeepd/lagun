@@ -1023,19 +1023,6 @@ pub struct ManagedProfile {
     pub allowed_users: Vec<String>,
 }
 
-/// Minimal YAML profile loader shared by startup and tests.
-pub fn read_connections_file(path: &Path) -> Result<Vec<serde_yaml::Value>, String> {
-    let raw =
-        std::fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let payload: serde_yaml::Value =
-        serde_yaml::from_str(&raw).map_err(|error| format!("invalid YAML: {error}"))?;
-    let entries = payload
-        .get("connections")
-        .and_then(|value| value.as_sequence())
-        .ok_or_else(|| "connections.yaml: 'connections' must be a list".to_string())?;
-    Ok(entries.clone())
-}
-
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
@@ -1793,21 +1780,5 @@ mod tests {
         assert!(parse_databases(Some("bad".into())).is_empty());
         assert!(parse_stored("2024-01-01T00:00:00Z") > DateTime::<Utc>::UNIX_EPOCH);
         assert_eq!(parse_stored("bad"), DateTime::<Utc>::UNIX_EPOCH);
-
-        let directory = tempfile::tempdir().unwrap();
-        let valid = directory.path().join("connections.yaml");
-        std::fs::write(
-            &valid,
-            "connections:\n  - id: one\n    name: One\n  - id: two\n",
-        )
-        .unwrap();
-        assert_eq!(read_connections_file(&valid).unwrap().len(), 2);
-        let top_level = directory.path().join("top.yaml");
-        std::fs::write(&top_level, "- a\n- b\n").unwrap();
-        assert!(read_connections_file(&top_level).is_err());
-        let malformed = directory.path().join("bad.yaml");
-        std::fs::write(&malformed, "connections: [").unwrap();
-        assert!(read_connections_file(&malformed).is_err());
-        assert!(read_connections_file(&directory.path().join("missing.yaml")).is_err());
     }
 }

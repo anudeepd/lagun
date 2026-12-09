@@ -46,23 +46,28 @@ impl AppState {
             config.sqlite_pool_size,
         )
         .await?;
-        let ldap = match &config.ldap {
-            Some(ldap_config) => Some(LdapRuntime::load(ldap_config.clone()).map_err(|error| {
-                anyhow::anyhow!(
-                    "Invalid LAGUN_LDAP_CONFIG at {}: {error}",
-                    ldap_config.config_path.display()
-                )
-            })?),
+        let ldap = match config.ldap.clone() {
+            Some(ldap_config) => {
+                let display_path = ldap_config.config_path.display().to_string();
+                let loaded = tokio::task::spawn_blocking(move || LdapRuntime::load(ldap_config))
+                    .await
+                    .expect("LDAP setup task");
+                Some(loaded.map_err(|error| {
+                    anyhow::anyhow!("Invalid LAGUN_LDAP_CONFIG at {display_path}: {error}")
+                })?)
+            }
             None => None,
         };
         #[cfg(feature = "ldap")]
-        let ldap_auth = match &config.ldap {
+        let ldap_auth = match config.ldap.clone() {
             Some(ldap_config) if !ldap_config.proxy_mode => {
-                Some(crate::ldap_gate::build_auth(ldap_config).map_err(|error| {
-                    anyhow::anyhow!(
-                        "Invalid LAGUN_LDAP_CONFIG at {}: {error:#}",
-                        ldap_config.config_path.display()
-                    )
+                let display_path = ldap_config.config_path.display().to_string();
+                let built =
+                    tokio::task::spawn_blocking(move || crate::ldap_gate::build_auth(&ldap_config))
+                        .await
+                        .expect("LDAP build task");
+                Some(built.map_err(|error| {
+                    anyhow::anyhow!("Invalid LAGUN_LDAP_CONFIG at {display_path}: {error:#}")
                 })?)
             }
             _ => None,

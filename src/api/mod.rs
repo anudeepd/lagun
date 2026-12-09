@@ -211,9 +211,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             state.clone(),
             middleware::audit_middleware,
         ))
-        .layer(axum_middleware::from_fn(middleware::cross_site))
-        .layer(axum_middleware::from_fn(middleware::security_headers))
-        .layer(axum_middleware::from_fn(middleware::request_id))
+        .layer(axum_middleware::from_fn_with_state(
+            state.clone(),
+            middleware::cross_site,
+        ))
         .layer(CompressionLayer::new().compress_when(SizeAbove::new(1024)));
     #[cfg(feature = "ldap")]
     if let Some(auth) = state.ldap_auth.clone() {
@@ -222,7 +223,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             ldapgate::middleware,
         ));
     }
-    if std::env::var_os("LAGUN_DEV").is_some() {
+    router = router
+        .layer(axum_middleware::from_fn(middleware::security_headers))
+        .layer(axum_middleware::from_fn(middleware::request_id));
+    if state.config.dev {
         router = router.layer(
             CorsLayer::new()
                 .allow_origin([
@@ -301,6 +305,7 @@ fn ready_response(ready: bool) -> Response {
 
 async fn favicon(State(state): State<Arc<AppState>>) -> Response {
     serve_asset(&state, "favicon.svg", "image/svg+xml", false)
+        .await
         .unwrap_or_else(|| ApiError::not_found("Not found").into_response())
 }
 
@@ -311,6 +316,7 @@ async fn third_party_licenses(State(state): State<Arc<AppState>>) -> Response {
         "text/plain; charset=utf-8",
         false,
     )
+    .await
     .unwrap_or_else(|| ApiError::not_found("Not found").into_response())
 }
 
@@ -329,11 +335,13 @@ async fn static_handler(State(state): State<Arc<AppState>>, uri: axum::http::Uri
         &requested,
         mime_for(&requested),
         requested.starts_with("assets/"),
-    ) {
+    )
+    .await
+    {
         return response;
     }
     // SPA fallback: any client route renders the shell.
-    match serve_asset(&state, "index.html", "text/html; charset=utf-8", false) {
+    match serve_asset(&state, "index.html", "text/html; charset=utf-8", false).await {
         Some(mut response) => {
             response.headers_mut().insert(
                 header::CACHE_CONTROL,
@@ -349,7 +357,16 @@ async fn static_handler(State(state): State<Arc<AppState>>, uri: axum::http::Uri
     }
 }
 
-fn static_asset(directory: &std::path::Path, path: &str) -> Option<Vec<u8>> {
+async fn static_asset(directory: &std::path::Path, path: &str) -> Option<Vec<u8>> {
+    let directory = directory.to_path_buf();
+    let path = path.to_string();
+    tokio::task::spawn_blocking(move || static_asset_blocking(&directory, &path))
+        .await
+        .ok()
+        .flatten()
+}
+
+fn static_asset_blocking(directory: &std::path::Path, path: &str) -> Option<Vec<u8>> {
     let root = std::fs::canonicalize(directory).ok()?;
     let candidate = std::fs::canonicalize(root.join(path)).ok()?;
     if !candidate.starts_with(&root) || !candidate.is_file() {
@@ -358,9 +375,14 @@ fn static_asset(directory: &std::path::Path, path: &str) -> Option<Vec<u8>> {
     std::fs::read(candidate).ok()
 }
 
-fn serve_asset(state: &AppState, path: &str, mime: &'static str, hashed: bool) -> Option<Response> {
+async fn serve_asset(
+    state: &AppState,
+    path: &str,
+    mime: &'static str,
+    hashed: bool,
+) -> Option<Response> {
     let body = if let Some(directory) = &state.config.static_dir {
-        static_asset(directory, path)?
+        static_asset(directory, path).await?
     } else {
         Assets::get(path)?.data.into_owned()
     };
@@ -480,9 +502,12 @@ mod tests {
         std::fs::write(root.join("index.html"), b"shell").unwrap();
         std::fs::create_dir(root.join("subdir")).unwrap();
         std::fs::write(directory.path().join("outside.txt"), b"outside").unwrap();
-        assert_eq!(static_asset(&root, "index.html"), Some(b"shell".to_vec()));
-        assert!(static_asset(&root, "missing.html").is_none());
-        assert!(static_asset(&root, "subdir").is_none());
-        assert!(static_asset(&root, "../outside.txt").is_none());
+        assert_eq!(
+            static_asset(&root, "index.html").await,
+            Some(b"shell".to_vec())
+        );
+        assert!(static_asset(&root, "missing.html").await.is_none());
+        assert!(static_asset(&root, "subdir").await.is_none());
+        assert!(static_asset(&root, "../outside.txt").await.is_none());
     }
 }

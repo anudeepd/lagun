@@ -177,6 +177,7 @@ fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
     if let Some(path) = &args.log_file {
         unsafe { std::env::set_var("LAGUN_LOG_FILE", path) };
     }
+    let config = Arc::new(lagun::config::Config::from_env()?);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("lagun-worker")
@@ -186,7 +187,6 @@ fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
     let port = args.port;
     let open_browser = args.open && !args.no_open;
     runtime.block_on(async move {
-        let config = Arc::new(lagun::config::Config::from_env()?);
         let state = lagun::state::AppState::new(config).await?;
         let router = lagun::api::router(state.clone());
         let address = resolve_address(&host, port).await?;

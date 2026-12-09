@@ -235,12 +235,6 @@ fn read_or_create_key_file(path: &Path) -> std::io::Result<String> {
             // below can install a fresh key.
             #[cfg(feature = "test-faults")]
             wait_for_fault_hook_release("LAGUN_TEST_KEY_FILE_REMOVE_RACE_RENDEZVOUS", path);
-            #[cfg(feature = "test-faults")]
-            if let Ok(millis) = std::env::var("LAGUN_TEST_KEY_FILE_REMOVE_RACE_MS")
-                && let Ok(millis) = millis.parse::<u64>()
-            {
-                std::thread::sleep(std::time::Duration::from_millis(millis));
-            }
             match std::fs::remove_file(path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -250,12 +244,6 @@ fn read_or_create_key_file(path: &Path) -> std::io::Result<String> {
         Err(error) => return Err(error),
     }
 
-    #[cfg(feature = "test-faults")]
-    if let Ok(millis) = std::env::var("LAGUN_TEST_KEY_FILE_RACE_MS")
-        && let Ok(millis) = millis.parse::<u64>()
-    {
-        std::thread::sleep(std::time::Duration::from_millis(millis));
-    }
     #[cfg(feature = "test-faults")]
     wait_for_fault_hook_release("LAGUN_TEST_KEY_FILE_RACE_RENDEZVOUS", path);
     let generated = Fernet::generate_key();
@@ -684,65 +672,74 @@ mod tests {
     fn key_file_creation_race_uses_the_winner() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("race.key");
+        let signal = directory.path().join("race-signal");
         let winner = Fernet::generate_key();
-        unsafe { std::env::set_var("LAGUN_TEST_KEY_FILE_RACE_MS", "200") };
+        unsafe {
+            std::env::set_var(
+                "LAGUN_TEST_KEY_FILE_RACE_RENDEZVOUS",
+                format!("{}\n{}", path.display(), signal.display()),
+            )
+        };
         let writer = {
             let path = path.clone();
+            let signal = signal.clone();
             let winner = winner.clone();
             std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                wait_for_fault_hook_signal(&signal);
                 std::fs::write(path, winner).unwrap();
+                std::fs::remove_dir(&signal).unwrap();
             })
         };
         let key = read_or_create_key_file(&path).unwrap();
         writer.join().unwrap();
-        unsafe { std::env::remove_var("LAGUN_TEST_KEY_FILE_RACE_MS") };
+        unsafe { std::env::remove_var("LAGUN_TEST_KEY_FILE_RACE_RENDEZVOUS") };
         assert_eq!(key, winner);
 
         let empty = directory.path().join("empty-race.key");
-        unsafe { std::env::set_var("LAGUN_TEST_KEY_FILE_RACE_MS", "200") };
+        let empty_signal = directory.path().join("empty-signal");
+        unsafe {
+            std::env::set_var(
+                "LAGUN_TEST_KEY_FILE_RACE_RENDEZVOUS",
+                format!("{}\n{}", empty.display(), empty_signal.display()),
+            )
+        };
         let writer = {
             let path = empty.clone();
+            let signal = empty_signal.clone();
             std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                wait_for_fault_hook_signal(&signal);
                 std::fs::write(path, "").unwrap();
+                std::fs::remove_dir(&signal).unwrap();
             })
         };
         let result = read_or_create_key_file(&empty);
         writer.join().unwrap();
-        unsafe { std::env::remove_var("LAGUN_TEST_KEY_FILE_RACE_MS") };
+        unsafe { std::env::remove_var("LAGUN_TEST_KEY_FILE_RACE_RENDEZVOUS") };
         assert!(result.is_err());
-
-        // A malformed race delay is ignored rather than failing the read.
-        let malformed = directory.path().join("malformed.key");
-        unsafe { std::env::set_var("LAGUN_TEST_KEY_FILE_RACE_MS", "not-a-number") };
-        let key = read_or_create_key_file(&malformed).unwrap();
-        unsafe { std::env::remove_var("LAGUN_TEST_KEY_FILE_RACE_MS") };
-        assert!(Fernet::new(&key).is_some());
 
         // Another process may delete the empty file between the read and the
         // cleanup; the create path must still install a fresh key.
         let vanished = directory.path().join("vanished.key");
+        let vanished_signal = directory.path().join("vanished-signal");
         std::fs::write(&vanished, "").unwrap();
-        unsafe { std::env::set_var("LAGUN_TEST_KEY_FILE_REMOVE_RACE_MS", "200") };
+        unsafe {
+            std::env::set_var(
+                "LAGUN_TEST_KEY_FILE_REMOVE_RACE_RENDEZVOUS",
+                format!("{}\n{}", vanished.display(), vanished_signal.display()),
+            )
+        };
         let remover = {
             let path = vanished.clone();
+            let signal = vanished_signal.clone();
             std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                wait_for_fault_hook_signal(&signal);
                 std::fs::remove_file(path).unwrap();
+                std::fs::remove_dir(&signal).unwrap();
             })
         };
         let key = read_or_create_key_file(&vanished).unwrap();
         remover.join().unwrap();
-        unsafe { std::env::remove_var("LAGUN_TEST_KEY_FILE_REMOVE_RACE_MS") };
-        assert!(Fernet::new(&key).is_some());
-
-        // A malformed remove-race delay is ignored too.
-        let malformed_remove = directory.path().join("malformed-remove.key");
-        std::fs::write(&malformed_remove, "").unwrap();
-        unsafe { std::env::set_var("LAGUN_TEST_KEY_FILE_REMOVE_RACE_MS", "nope") };
-        let key = read_or_create_key_file(&malformed_remove).unwrap();
-        unsafe { std::env::remove_var("LAGUN_TEST_KEY_FILE_REMOVE_RACE_MS") };
+        unsafe { std::env::remove_var("LAGUN_TEST_KEY_FILE_REMOVE_RACE_RENDEZVOUS") };
         assert!(Fernet::new(&key).is_some());
     }
 

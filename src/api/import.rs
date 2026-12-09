@@ -36,9 +36,13 @@ pub async fn import_preview(
     let (config, staged) = stage_upload(multipart, state.config.import_max_file_bytes).await?;
     require_db_scope(&session, Some(&config.database))?;
     let result = if config.format == "csv" {
-        preview_csv(&config, &staged)?
+        let config_for_preview = config.clone();
+        let staged_for_preview = Arc::clone(&staged);
+        run_blocking(move || preview_csv(&config_for_preview, &staged_for_preview)).await?
     } else {
-        preview_dump(&config, &staged)?
+        let config_for_preview = config.clone();
+        let staged_for_preview = Arc::clone(&staged);
+        run_blocking(move || preview_dump(&config_for_preview, &staged_for_preview)).await?
     };
     Ok(Json(result))
 }
@@ -82,7 +86,7 @@ pub async fn import_data(
 async fn stage_upload(
     mut multipart: Multipart,
     max_bytes: u64,
-) -> Result<(ImportConfig, NamedTempFile), ApiError> {
+) -> Result<(ImportConfig, Arc<NamedTempFile>), ApiError> {
     let mut config_text: Option<String> = None;
     let mut staged: Option<NamedTempFile> = None;
     let mut total = 0u64;
@@ -100,8 +104,9 @@ async fn stage_upload(
                 config_text = Some(text);
             }
             Some("file") => {
-                let mut file =
-                    NamedTempFile::new().map_err(crate::api::common::internal_display)?;
+                let mut file = run_blocking(NamedTempFile::new)
+                    .await
+                    .map_err(crate::api::common::internal_display)?;
                 while let Some(chunk) = field
                     .chunk()
                     .await
@@ -113,7 +118,8 @@ async fn stage_upload(
                             "File too large ({total} bytes). Max is {max_bytes} bytes."
                         )));
                     }
-                    file.write_all(&chunk)
+                    file = run_blocking(move || file.write_all(&chunk).map(|()| file))
+                        .await
                         .map_err(crate::api::common::internal_display)?;
                 }
                 staged = Some(file);
@@ -135,6 +141,7 @@ async fn stage_upload(
             "input": serde_json::Value::Null,
         }])))
     })?;
+    let staged = Arc::new(staged);
     config.delimiter = config.delimiter.replace("\\t", "\t");
     validate_config(&config)?;
     Ok((config, staged))
@@ -347,9 +354,11 @@ async fn import_csv(
     session_id: &str,
     acting: Option<&str>,
     config: &ImportConfig,
-    staged: &NamedTempFile,
+    staged: &Arc<NamedTempFile>,
 ) -> Result<ImportResult, ApiError> {
-    let mut reader = csv_reader(staged, config)?;
+    let staged_for_open = Arc::clone(staged);
+    let config_for_open = config.clone();
+    let mut reader = run_blocking(move || csv_reader(&staged_for_open, &config_for_open)).await?;
     let deadline = Instant::now() + state.config.import_max_runtime;
     let mut lease = state
         .pools
@@ -629,10 +638,12 @@ async fn import_dump(
     session_id: &str,
     acting: Option<&str>,
     config: &ImportConfig,
-    staged: &NamedTempFile,
+    staged: &Arc<NamedTempFile>,
     session: &crate::models::SessionRead,
 ) -> Result<ImportResult, ApiError> {
-    let reader = open_text_reader(staged, &config.encoding)?;
+    let staged_for_open = Arc::clone(staged);
+    let encoding = config.encoding.clone();
+    let reader = run_blocking(move || open_text_reader(&staged_for_open, &encoding)).await?;
     let mut statements =
         crate::sql::split::SqlStatementReader::new(reader, state.config.import_max_statement_bytes);
     let scope = effective_scope(session);
@@ -674,15 +685,14 @@ async fn import_dump(
     let mut timed_out = false;
     let mut current_db = config.database.clone();
     loop {
-        let (statement, statement_line) =
-            match tokio::task::block_in_place(|| statements.next_statement()) {
-                Ok(Some(statement)) => statement,
-                Ok(None) => break,
-                Err(parse_error) => {
-                    error = Some(format!("SQL parse error: {parse_error}"));
-                    break;
-                }
-            };
+        let (statement, statement_line) = match blocking(|| statements.next_statement()) {
+            Ok(Some(statement)) => statement,
+            Ok(None) => break,
+            Err(parse_error) => {
+                error = Some(format!("SQL parse error: {parse_error}"));
+                break;
+            }
+        };
         if Instant::now() > deadline {
             error = Some(format!(
                 "Import exceeded the {}-second limit after {processed} statements",
@@ -970,6 +980,12 @@ fn remaining(deadline: Instant, total: Duration) -> Duration {
     } else {
         left.min(total)
     }
+}
+
+async fn run_blocking<T: Send + 'static>(operation: impl FnOnce() -> T + Send + 'static) -> T {
+    tokio::task::spawn_blocking(operation)
+        .await
+        .expect("blocking IO task")
 }
 
 #[cfg(test)]
