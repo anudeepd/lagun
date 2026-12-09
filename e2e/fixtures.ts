@@ -25,8 +25,13 @@ export function dataGridRows(page: Page) {
 /** Replace text after the grid finishes positioning the inline editor's caret. */
 export async function replaceInlineCellText(editor: Locator, value: string) {
   await expect(editor).toBeFocused()
-  // A double click initially selects the existing text. The grid collapses
-  // that selection on the next frame, which can interrupt Playwright's fill.
+  // ResultGrid's onCellEditingStarted queues placeInlineEditorCaretAtEnd inside
+  // requestAnimationFrame. Waiting two animation frames after focus ensures
+  // that caret collapse has already fired before Playwright's fill() selects
+  // and replaces the text.
+  await editor.evaluate(() => new Promise<void>(resolve =>
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+  ))
   await expect.poll(() => editor.evaluate(element => {
     const input = element as HTMLInputElement
     return input.selectionStart === input.value.length && input.selectionEnd === input.value.length

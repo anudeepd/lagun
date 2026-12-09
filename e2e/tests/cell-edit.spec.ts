@@ -7,7 +7,7 @@
  * Cell editing is only available in the TableTab (schema-tree → Data view),
  * not in the plain query result grid.
  */
-import { dataGridRows, test, expect } from '../fixtures'
+import { dataGridRows, replaceInlineCellText, test, expect } from '../fixtures'
 
 test('edit a cell and verify the change persists', async ({ page, sessionId }) => {
   await page.goto('/')
@@ -33,8 +33,7 @@ test('edit a cell and verify the change persists', async ({ page, sessionId }) =
 
   // Type the new value into the cell editor
   const cellEditor = page.locator('.ag-text-field-input')
-  await cellEditor.waitFor({ state: 'visible', timeout: 5000 })
-  await cellEditor.fill('99.99')
+  await replaceInlineCellText(cellEditor, '99.99')
   await cellEditor.press('Enter')
 
   // The grid reloads after a successful update — verify the new value appears

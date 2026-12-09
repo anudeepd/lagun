@@ -4,7 +4,7 @@
  * Rapidly edit multiple cells and click Apply before all blurs have fired,
  * simulating the race condition where the grid still has an in-progress edit.
  */
-import { dataGridRows, test, expect } from '../fixtures'
+import { dataGridRows, replaceInlineCellText, test, expect } from '../fixtures'
 
 test('Apply while a second cell editor is still open commits the in-flight edit', async ({ page, sessionId }) => {
   await page.goto('/')
@@ -20,16 +20,14 @@ test('Apply while a second cell editor is still open commits the in-flight edit'
   const widgetPrice = dataGridRows(page).nth(0).locator('[col-id="price"]')
   await widgetPrice.dblclick()
   const editor0 = page.locator('.ag-text-field-input')
-  await editor0.waitFor({ state: 'visible', timeout: 5000 })
-  await editor0.fill('11.11')
+  await replaceInlineCellText(editor0, '11.11')
   await editor0.press('Enter')
 
   // Now edit Gadget's price but do NOT press Enter — leave the editor open
   const gadgetPrice = dataGridRows(page).nth(1).locator('[col-id="price"]')
   await gadgetPrice.dblclick()
   const editor1 = page.locator('.ag-text-field-input')
-  await editor1.waitFor({ state: 'visible', timeout: 5000 })
-  await editor1.fill('22.22')
+  await replaceInlineCellText(editor1, '22.22')
 
   // Click Apply while Gadget's editor is still open.
   // The stopEditing() guard in handleApplyChanges forces the commit.
@@ -55,15 +53,13 @@ test('rapid multi-cell edits followed by a single Apply persist all changes', as
   const widgetPrice = dataGridRows(page).nth(0).locator('[col-id="price"]')
   await widgetPrice.dblclick()
   const editor0 = page.locator('.ag-text-field-input')
-  await editor0.waitFor({ state: 'visible', timeout: 5000 })
-  await editor0.fill('11.11')
+  await replaceInlineCellText(editor0, '11.11')
   await editor0.press('Enter')
 
   const gadgetPrice = dataGridRows(page).nth(1).locator('[col-id="price"]')
   await gadgetPrice.dblclick()
   const editor1 = page.locator('.ag-text-field-input')
-  await editor1.waitFor({ state: 'visible', timeout: 5000 })
-  await editor1.fill('22.22')
+  await replaceInlineCellText(editor1, '22.22')
   await editor1.press('Enter')
 
   const applyButton = page.getByRole('button', { name: /Apply/ })

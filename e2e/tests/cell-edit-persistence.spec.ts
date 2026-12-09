@@ -1,7 +1,7 @@
 /**
  * E2E: A committed cell edit survives a full page reload.
  */
-import { dataGridRows, openProductsDataView, test, expect } from '../fixtures'
+import { dataGridRows, openProductsDataView, replaceInlineCellText, test, expect } from '../fixtures'
 
 test('a committed cell edit is still present after reload', async ({ page, sessionId }) => {
   await openProductsDataView(page)
@@ -10,8 +10,7 @@ test('a committed cell edit is still present after reload', async ({ page, sessi
   const priceCell = widgetRow.locator('[col-id="price"]')
   await priceCell.dblclick()
   const cellEditor = page.locator('.ag-text-field-input')
-  await cellEditor.waitFor({ state: 'visible', timeout: 5000 })
-  await cellEditor.fill('77.77')
+  await replaceInlineCellText(cellEditor, '77.77')
   await cellEditor.press('Enter')
 
   const applyButton = page.getByRole('button', { name: /^Apply \(/ })
