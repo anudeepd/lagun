@@ -114,7 +114,12 @@ try {
   if (ldapMode) command.push("--ldap-config", ldapPath);
   let output = "";
   const child = spawn(command[0], command.slice(1), {
-    env: { ...process.env, LAGUN_DB: join(data, "lagun.db") },
+    env: {
+      ...process.env,
+      HOME: data,
+      LAGUN_DB: join(data, "lagun.db"),
+      LAGUN_DISABLE_KEYRING: "1",
+    },
     stdio: ["ignore", "pipe", "pipe"],
   });
   child.stdout.on("data", (chunk) => (output += chunk));

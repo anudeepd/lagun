@@ -20,25 +20,6 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Install MariaDB for integration and e2e coverage
-        run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y mariadb-server apparmor-utils
-
-      - name: Allow the private MariaDB data directory
-        run: |
-          sudo systemctl stop mariadb || true
-          sudo systemctl stop apparmor || true
-          sudo aa-teardown || true
-          sudo aa-complain /usr/sbin/mariadbd || true
-          for profile in /etc/apparmor.d/usr.sbin.mariadbd /etc/apparmor.d/mariadbd; do
-            if [ -f "$profile" ]; then
-              sudo mkdir -p /etc/apparmor.d/disable
-              sudo ln -sf "$profile" /etc/apparmor.d/disable/
-              sudo apparmor_parser -R "$profile" || true
-            fi
-          done
-
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: llvm-tools-preview
@@ -47,7 +28,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: "22"
           cache: npm
@@ -60,17 +41,22 @@ jobs:
           npm ci --prefix frontend
           npm ci --prefix e2e
 
-      - name: Install browsers
-        working-directory: e2e
-        run: npx playwright install --with-deps chromium firefox
-
-      - name: Start MariaDB for integration tests
-        run: LAGUN_MYSQL_BASE=/tmp ./scripts/dev-mysql.sh start
+      - name: Start MariaDB containers for integration and e2e coverage
+        run: |
+          ./scripts/ci-mariadb.sh start 3307
+          ./scripts/ci-mariadb.sh start 3308
 
       - name: Run Rust tests with line and branch coverage
         run: ./scripts/rust-coverage.sh
         env:
-          LAGUN_MYSQL_BASE: /tmp
+          LAGUN_SKIP_LOCAL_MYSQL: "1"
+          LAGUN_PLAYWRIGHT_DOCKER: "1"
+
+      - name: Stop MariaDB containers
+        if: always()
+        run: |
+          ./scripts/ci-mariadb.sh stop 3307
+          ./scripts/ci-mariadb.sh stop 3308
 
       - name: Run frontend tests with coverage
         run: npm --prefix frontend run test:coverage
@@ -112,3 +98,4 @@ jobs:
         run: node scripts/check-sonar-quality.mjs
         env:
           SONAR_PROJECT_KEY: ${{ steps.sonar-auth.outputs.project-key }}
+          SONAR_PULL_REQUEST: ${{ github.event.pull_request.number }}

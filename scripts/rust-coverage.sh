@@ -71,10 +71,23 @@ fi
 sleep 2
 
 E2E_STATUS=0
-(
-  cd e2e
-  E2E_MYSQL_PORT=3308 npx playwright test --reporter=line --retries=1
-) || E2E_STATUS=$?
+if [[ "${LAGUN_PLAYWRIGHT_DOCKER:-}" == "1" ]]; then
+  PW_VERSION="$(node -p 'require("./e2e/package-lock.json").packages["node_modules/@playwright/test"].version')"
+  docker run --rm --ipc=host --network=host \
+    --user "$(id -u):$(id -g)" \
+    --env HOME=/tmp \
+    --env CI=true \
+    --env E2E_MYSQL_PORT=3308 \
+    --volume "$ROOT:$ROOT" \
+    --workdir "$ROOT/e2e" \
+    "mcr.microsoft.com/playwright:v${PW_VERSION}-noble" \
+    npx playwright test --reporter=line --retries=1 || E2E_STATUS=$?
+else
+  (
+    cd e2e
+    E2E_MYSQL_PORT=3308 npx playwright test --reporter=line --retries=1
+  ) || E2E_STATUS=$?
+fi
 
 kill -TERM "$SERVER_PID"
 for _ in {1..200}; do

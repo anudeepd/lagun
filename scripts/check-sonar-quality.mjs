@@ -72,7 +72,7 @@ export async function main() {
   );
   const pullRequest =
     process.env.GITHUB_EVENT_NAME === "pull_request"
-      ? pullRequestMatch?.[1]
+      ? process.env.SONAR_PULL_REQUEST || pullRequestMatch?.[1]
       : undefined;
   const measures = await fetchSonarMetrics({
     host: process.env.SONAR_HOST_URL || DEFAULT_HOST,

@@ -16,6 +16,7 @@ dev: frontend
 
 test:
 	cargo test
+	cargo test --features ldap --lib
 
 test-integration:
 	./scripts/dev-mysql.sh start
@@ -26,6 +27,7 @@ fmt:
 
 clippy:
 	cargo clippy --all-targets -- -D warnings
+	cargo clippy --all-targets --features ldap -- -D warnings
 
 licenses:
 	node scripts/generate-third-party-licenses.mjs

@@ -13,10 +13,18 @@ LOG="$BASE/.dev/mysql/server.log"
 PORT="${LAGUN_DEV_MYSQL_PORT:-3307}"
 SOCKET="$RUN/mysql.sock"
 PIDFILE="$RUN/mysql.pid"
-SERVER="$(command -v mariadbd || command -v mysqld)"
-CLIENT="$(command -v mariadb || command -v mysql)"
+SERVER="$(command -v mariadbd || command -v mysqld || true)"
+CLIENT="$(command -v mariadb || command -v mysql || true)"
 
 start() {
+  if [[ "${LAGUN_SKIP_LOCAL_MYSQL:-}" == "1" ]]; then
+    echo "Skipping local dev MariaDB startup (LAGUN_SKIP_LOCAL_MYSQL=1)"
+    return
+  fi
+  if [[ -z "$SERVER" || -z "$CLIENT" ]]; then
+    echo "error: mariadbd/mariadb binaries not found in PATH" >&2
+    exit 1
+  fi
   if [[ -f "$PIDFILE" ]] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
     echo "MariaDB already running on port $PORT (pid $(cat "$PIDFILE"))"
     return
@@ -65,6 +73,9 @@ SQL
 }
 
 stop() {
+  if [[ "${LAGUN_SKIP_LOCAL_MYSQL:-}" == "1" ]]; then
+    return
+  fi
   if [[ -f "$PIDFILE" ]]; then
     kill "$(cat "$PIDFILE")" 2>/dev/null || true
     for _ in $(seq 1 50); do

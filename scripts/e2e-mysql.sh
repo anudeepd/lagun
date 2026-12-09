@@ -11,10 +11,18 @@ LOG="$BASE/.dev/e2e-mysql/server.log"
 PORT="${E2E_MYSQL_PORT:-3308}"
 SOCKET="$RUN/mysql.sock"
 PIDFILE="$RUN/mysql.pid"
-SERVER="$(command -v mariadbd || command -v mysqld)"
-CLIENT="$(command -v mariadb || command -v mysql)"
+SERVER="$(command -v mariadbd || command -v mysqld || true)"
+CLIENT="$(command -v mariadb || command -v mysql || true)"
 
 start() {
+  if [[ "${LAGUN_SKIP_LOCAL_MYSQL:-}" == "1" ]]; then
+    echo "Skipping local e2e MariaDB startup (LAGUN_SKIP_LOCAL_MYSQL=1)"
+    return
+  fi
+  if [[ -z "$SERVER" || -z "$CLIENT" ]]; then
+    echo "error: mariadbd/mariadb binaries not found in PATH" >&2
+    exit 1
+  fi
   if [[ -f "$PIDFILE" ]] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
     echo "e2e MariaDB already running on port $PORT"
     return
@@ -60,6 +68,9 @@ SQL
 }
 
 stop() {
+  if [[ "${LAGUN_SKIP_LOCAL_MYSQL:-}" == "1" ]]; then
+    return
+  fi
   if [[ -f "$PIDFILE" ]]; then
     pid="$(cat "$PIDFILE" 2>/dev/null || true)"
     if [[ -n "$pid" ]]; then
