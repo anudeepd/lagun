@@ -597,6 +597,91 @@ mod tests {
         state.shutdown().await;
     }
 
+    #[cfg(feature = "ldap")]
+    #[tokio::test]
+    async fn ldap_router_preserves_app_csp_and_branded_login() {
+        use base64::Engine as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let ldap_path = directory.path().join("ldapgate.yaml");
+        let yaml = format!(
+            "{}  app_name: Internal Apps\n",
+            include_str!("../tests/fixtures/ldap.yaml")
+        );
+        std::fs::write(&ldap_path, &yaml).unwrap();
+        let mut state = AppState::new(test_config(&directory, ldap_path, true))
+            .await
+            .unwrap();
+        let gate = ldapgate::Config::from_yaml(&yaml).unwrap();
+        let dir = Arc::new(ldapgate::StaticDirectory::new().with_user("alice", "secret"));
+        let auth = crate::ldap_gate::build_auth_with(gate, dir).unwrap();
+        Arc::get_mut(&mut state).unwrap().ldap_auth = Some(auth);
+
+        let router = crate::api::router(state.clone());
+
+        let login = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/_auth/login")
+                    .header(header::ACCEPT, "text/html")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(login.status(), axum::http::StatusCode::OK);
+        assert!(login.headers().get("x-request-id").is_some());
+        let login_csp = login
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(login_csp.contains("'nonce-"), "{login_csp}");
+        let login_body = axum::body::to_bytes(login.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let login_html = String::from_utf8_lossy(&login_body);
+        assert!(login_html.contains("<title>Sign in — Lagun</title>"));
+        assert!(login_html.contains("<h1 class=\"logo-text\">Lagun</h1>"));
+        assert!(!login_html.contains("Internal Apps"));
+
+        let credentials = base64::engine::general_purpose::STANDARD.encode("alice:secret");
+        let shell = router
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header(header::AUTHORIZATION, format!("Basic {credentials}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(shell.status(), axum::http::StatusCode::OK);
+        assert!(shell.headers().get("x-request-id").is_some());
+        assert_eq!(
+            shell
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            APP_CSP
+        );
+        assert_eq!(
+            shell
+                .headers()
+                .get(header::REFERRER_POLICY)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "same-origin"
+        );
+        state.shutdown().await;
+    }
+
     #[tokio::test]
     async fn capture_details_handles_bodies_and_limits() {
         let request = Request::builder()

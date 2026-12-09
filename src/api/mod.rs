@@ -215,6 +215,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             state.clone(),
             middleware::cross_site,
         ))
+        .layer(axum_middleware::from_fn(middleware::security_headers))
         .layer(CompressionLayer::new().compress_when(SizeAbove::new(1024)));
     #[cfg(feature = "ldap")]
     if let Some(auth) = state.ldap_auth.clone() {
@@ -223,9 +224,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             ldapgate::middleware,
         ));
     }
-    router = router
-        .layer(axum_middleware::from_fn(middleware::security_headers))
-        .layer(axum_middleware::from_fn(middleware::request_id));
+    router = router.layer(axum_middleware::from_fn(middleware::request_id));
     if state.config.dev {
         router = router.layer(
             CorsLayer::new()

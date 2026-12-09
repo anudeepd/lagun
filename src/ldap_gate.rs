@@ -31,7 +31,7 @@ pub fn build_auth(config: &LdapConfig) -> anyhow::Result<ldapgate::AuthState> {
     build_auth_with(gate, Arc::new(directory))
 }
 
-fn build_auth_with(
+pub(crate) fn build_auth_with(
     mut config: ldapgate::Config,
     directory: Arc<dyn ldapgate::Directory>,
 ) -> anyhow::Result<ldapgate::AuthState> {
@@ -94,7 +94,6 @@ pub fn render_login_page(context: &ldapgate::LoginRender<'_>) -> String {
         (" autofocus", "", "false")
     };
     LOGIN_TEMPLATE
-        .replace("__APP_NAME__", &escape_html(context.app_name))
         .replace("__CSRF_NONCE__", &escape_html(context.nonce))
         .replace("__ERROR_BLOCK__", &error_block)
         .replace("__LOGIN_PATH__", &escape_html(context.action))
@@ -229,7 +228,7 @@ mod tests {
     #[test]
     fn login_page_renders_custom_theme_and_escapes_context() {
         let initial = render_login_page(&ldapgate::LoginRender {
-            app_name: "Lagun",
+            app_name: "Internal Apps",
             action: "/_auth/login",
             csrf: "csrf-token",
             redirect: "",
@@ -237,6 +236,8 @@ mod tests {
             nonce: "nonce-1",
         });
         assert!(initial.contains("<title>Sign in — Lagun</title>"));
+        assert!(initial.contains("<h1 class=\"logo-text\">Lagun</h1>"));
+        assert!(!initial.contains("Internal Apps"));
         assert!(initial.contains("const hasError = false;"));
         assert!(initial.contains("lagun:login:username"));
         assert!(initial.contains("autofocus required"));
@@ -251,7 +252,7 @@ mod tests {
             error: Some("Bad <creds> & 'quote'"),
             nonce: "nonce-2",
         });
-        assert!(failed.contains("<title>Sign in — Lagun &lt;Ops&gt;</title>"));
+        assert!(failed.contains("<title>Sign in — Lagun</title>"));
         assert!(failed.contains("action=\"/_auth/login?a=1&amp;b=2\""));
         assert!(failed.contains("value=\"/?tab=1&amp;x=&quot;2&quot;\""));
         assert!(failed.contains("value=\"tok&#39;&quot;&lt;&gt;\""));
