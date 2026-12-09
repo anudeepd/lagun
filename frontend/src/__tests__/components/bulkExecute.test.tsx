@@ -44,6 +44,14 @@ describe('splitStatements', () => {
     expect(splitStatements('/* comment */ SELECT 1')).toEqual(['/* comment */ SELECT 1'])
   })
 
+  it('honours DELIMITER directives for procedure bodies', () => {
+    const script = 'DELIMITER $$\nCREATE PROCEDURE p() BEGIN SELECT 1; SELECT 2; END$$\nDELIMITER ;\nSELECT 3;'
+    expect(splitStatements(script)).toEqual([
+      'CREATE PROCEDURE p() BEGIN SELECT 1; SELECT 2; END',
+      'SELECT 3',
+    ])
+  })
+
   it('keeps backslash-escaped quotes inside MySQL string literals', () => {
     const first = String.raw`SELECT 'it\'s; still a string'`
     expect(splitStatements(`${first}; SELECT 2;`)).toEqual([first, 'SELECT 2'])

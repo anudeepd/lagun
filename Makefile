@@ -1,59 +1,58 @@
-.PHONY: dev build build-frontend licenses dist install install-dev clean lint test test-frontend test-e2e test-all publish
+.PHONY: build release dev frontend test test-integration fmt clippy e2e licenses mysql-start mysql-stop wheel install-smoke clean
 
-dev:
-	python dev.py
+WHEEL_VENV ?= .venv-wheel
 
-# `npm ci`, not `npm install`: the committed bundle must be built from the
-# committed lockfile, otherwise two builds of the same commit can ship
-# different code. `licenses` runs last so the notices are generated from, and
-# cross-checked against, the bundle that was just emitted: Vite copies the
-# previous frontend/public/THIRD_PARTY_LICENSES.txt into lagun/static/ during
-# the build, and the script then rewrites both copies from the new bundle.
-build-frontend:
-	cd frontend && npm ci
+build: frontend
+	cargo build
+
+release: frontend
+	cargo build --release --features ldap
+
+frontend:
 	cd frontend && npm run build
-	$(MAKE) licenses
 
-# Regenerates frontend/public/THIRD_PARTY_LICENSES.txt and the byte-identical
-# copy Vite's `publicDir` puts in lagun/static/. Needs frontend/node_modules
-# (`cd frontend && npm ci`); commit the result.
-licenses:
-	python3 scripts/generate-third-party-licenses.py
-
-build: build-frontend
-	uv lock --check
-	uv build
-
-dist: build
-
-install-dev:
-	pip install -e ".[dev]"
-
-install:
-	pip install -e .
-
-publish: build
-	UV_PUBLISH_TOKEN=$$(python3 -c "import configparser; c = configparser.ConfigParser(); c.read('$${HOME}/.pypirc'); print(c['pypi']['password'])") uv publish
-
-clean:
-	rm -rf dist/ build/ *.egg-info lagun/static/* frontend/dist/
-	find . -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true
-	find . -name "*.pyc" -delete
-
-lint:
-	uv run ruff check lagun/
-	uv run ruff format --check lagun/
+dev: frontend
+	cargo run -- serve --open
 
 test:
-	uv run pytest tests/ -v
+	cargo test
 
-test-frontend:
-	cd frontend && npm run test
+test-integration:
+	./scripts/dev-mysql.sh start
+	cargo test --test integration -- --ignored --test-threads=1
 
-test-e2e:
-	cd e2e && npx playwright test
+fmt:
+	cargo fmt --all
 
-test-all:
-	$(MAKE) test
-	$(MAKE) test-frontend
-	$(MAKE) test-e2e
+clippy:
+	cargo clippy --all-targets -- -D warnings
+
+licenses:
+	node scripts/generate-third-party-licenses.mjs
+
+e2e: release
+	./scripts/e2e-mysql.sh start
+	cd e2e && E2E_MYSQL_PORT=3308 npx playwright test --reporter=line; status=$$?; cd ..; ./scripts/e2e-mysql.sh stop; exit $$status
+
+# Build the deployable platform wheel. LDAP is compiled in through pyproject.
+wheel: frontend $(WHEEL_VENV)/bin/maturin
+	$(WHEEL_VENV)/bin/maturin build --release -o dist
+
+$(WHEEL_VENV)/bin/maturin:
+	python3 -m venv $(WHEEL_VENV)
+	$(WHEEL_VENV)/bin/pip install --disable-pip-version-check "maturin>=1.14,<2"
+
+# Install the wheel in a throwaway venv and exercise the real binary.
+install-smoke: wheel
+	node scripts/smoke-wheel.mjs dist
+	node scripts/smoke-wheel.mjs dist --ldap
+
+mysql-start:
+	./scripts/dev-mysql.sh start
+
+mysql-stop:
+	./scripts/dev-mysql.sh stop
+
+clean:
+	cargo clean
+	rm -rf static/assets dist coverage

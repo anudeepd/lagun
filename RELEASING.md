@@ -1,7 +1,32 @@
 # Releasing Lagun
 
-Releases are created from **Actions → Release → Run workflow** on the `main` branch. Choose a semantic version bump (`patch`, `minor`, or `major`) and leave **publish** unchecked for a preview. Preview runs validate the current synchronized version, run all backend and frontend checks, build and smoke-test the wheel and source distribution, then retain the tested files as the `lagun-dist` workflow artifact; they do not commit, tag, create a GitHub Release, or publish to PyPI.
+Releases are built by **Actions → Release → Run workflow** with a tag such as
+`v0.4.0`. The workflow checks that the tag matches `Cargo.toml`, builds the
+self-contained Linux and macOS binaries with the `ldap` feature, builds one
+platform wheel per target, and creates a GitHub Release with every artifact.
 
-For a release, select **publish** and the intended bump. The workflow calculates the next version from `pyproject.toml`, verifies that the corresponding `v<version>` tag is unused, synchronizes the Python, npm, npm lock, and uv lock versions, and builds and validates both distributions. After all checks succeed it commits the version files to `main`, creates the GitHub Release with the exact tested distribution artifacts, and publishes those artifacts to PyPI through GitHub OIDC. The `pypi` GitHub environment is already configured as the PyPI Trusted Publisher for `anudeepd/lagun` and this `release.yml` workflow; no API token is used.
+Before dispatching:
 
-The release checks require `uv sync --extra dev --extra ldap`, `uv lock --check`, Ruff, backend tests, frontend npm lint/tests/build, generated license notices, a freshness check of both committed frontend output locations, and the `e2e` Playwright suite against an isolated MySQL 8 service (with Chromium and Firefox installed). Before dispatching a real release, merge the desired code and changelog updates to `main`, ensure the committed frontend bundle and notices are current, and confirm the run has permission to push the version commit to `main`.
+1. Set the version in `Cargo.toml`, `Cargo.lock`, `frontend/package.json`, and
+   `frontend/package-lock.json` with `node scripts/release-version.mjs set <version>`.
+2. Rebuild the committed bundle with `make frontend` and commit `static/`.
+3. Update `CHANGELOG.md`.
+4. Run `cargo fmt --all -- --check`, `cargo clippy --all-targets --features ldap -- -D warnings`,
+   `cargo test`, and `cargo test --test integration -- --ignored --test-threads=1`.
+5. Run `make e2e` with a local MariaDB.
+
+The workflow does not bump versions or push commits. It publishes the exact
+binary and wheel built from the dispatched commit.
+
+## Targets
+
+| Target | Runner |
+| --- | --- |
+| `x86_64-unknown-linux-gnu` | `ubuntu-24.04` |
+| `aarch64-unknown-linux-gnu` | `ubuntu-24.04-arm` |
+| `aarch64-apple-darwin` | `macos-15` |
+| `x86_64-apple-darwin` | `macos-15-intel` |
+| `x86_64-pc-windows-msvc` | `windows-2025` |
+
+Each wheel installs into a fresh virtual environment and is tested twice: once
+without LDAP and once with an LDAP config that must redirect to the login page.

@@ -4,7 +4,7 @@
  * Verifies that many consecutive edit→Apply→reload cycles do not
  * accumulate stale state that causes a later update to silently fail.
  */
-import { dataGridRows, test, expect } from '../fixtures'
+import { dataGridRows, replaceInlineCellText, test, expect } from '../fixtures'
 
 async function editCellAndApply(
   page,
@@ -18,8 +18,7 @@ async function editCellAndApply(
   await cell.scrollIntoViewIfNeeded()
   await cell.click()
   await cell.dblclick()
-  await expect(editor).toBeVisible({ timeout: 10_000 })
-  await editor.fill(newValue)
+  await replaceInlineCellText(editor, newValue)
   await editor.press('Enter')
 
   // The staged-change footer opens the review dialog; the write only happens
@@ -33,10 +32,16 @@ async function editCellAndApply(
   await expect(reviewDialog).toBeVisible({ timeout: 5000 })
   const rowUpdate = page.waitForResponse(response =>
     response.request().method() === 'POST' &&
-    response.url().includes(`/api/v1/sessions/${sessionId}/row-update`)
+    response.url().endsWith(`/api/v1/sessions/${sessionId}/row-update`)
   )
   await reviewDialog.getByRole('button', { name: 'Apply Changes' }).click()
-  expect((await rowUpdate).ok()).toBe(true)
+  const response = await rowUpdate
+  expect(response.ok()).toBe(true)
+  const outcome = await response.json()
+  expect(outcome, `Saving price ${newValue}: ${outcome.error ?? ''}`).toMatchObject({
+    ok: true,
+    affected_rows: 1,
+  })
   await expect(reviewDialog).toBeHidden()
   await expect(reviewTitle).toHaveCount(0)
   await expect(applyButton).toBeHidden()

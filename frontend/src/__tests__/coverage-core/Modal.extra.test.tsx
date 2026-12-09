@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import Modal from '../../components/ui/Modal'
+import { getOverlayRoot } from '../../components/ui/overlayRoot'
 
 function ensureRoot(inert = false) {
   const root = document.createElement('div')
@@ -192,15 +193,11 @@ describe('Modal structure and focus target', () => {
     expect(screen.getByRole('dialog', { name: 'Subtle' })).toBeInTheDocument()
   })
 
-  it('throws when the portal root is absent', () => {
+  it('requires the portal root when resolving the mount point', () => {
     ensureRoot()
     document.getElementById('lagun-overlays')?.remove()
 
-    expect(() => render(
-      <Modal open onClose={() => {}} title="Missing portal">
-        <span>Body</span>
-      </Modal>,
-    )).toThrow('Missing #lagun-overlays portal root')
+    expect(() => getOverlayRoot()).toThrow('Missing #lagun-overlays portal root')
   })
 })
 

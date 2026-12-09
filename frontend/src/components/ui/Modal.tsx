@@ -4,6 +4,7 @@ import { AnimatePresence, useIsPresent, useReducedMotion } from 'motion/react'
 import * as m from 'motion/react-m'
 import { X } from 'lucide-react'
 import Button from './Button'
+import { getOverlayRoot } from './overlayRoot'
 import { exitSpring, motionDistance, motionDuration, motionEase, popOffTransition, spatialTransition, surfaceTransition } from '../../motion/tokens'
 
 interface ModalProps {
@@ -171,9 +172,6 @@ export default function Modal({ open, onClose, title, children, footer, width = 
     }
   }, [open, initialFocusRef, restoreFocus])
 
-  const overlayRoot = document.getElementById('lagun-overlays')
-  if (!overlayRoot) throw new Error('Missing #lagun-overlays portal root')
-
   return createPortal(
     <AnimatePresence initial={false} mode="sync">
       {open && (
@@ -194,6 +192,6 @@ export default function Modal({ open, onClose, title, children, footer, width = 
         </ModalShell>
       )}
     </AnimatePresence>,
-    overlayRoot,
+    getOverlayRoot(),
   )
 }

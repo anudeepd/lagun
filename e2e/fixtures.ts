@@ -2,13 +2,14 @@
  * Shared fixtures and helpers for Playwright e2e tests.
  *
  * Assumes the following are already running before tests start:
- *   - MySQL on E2E_MYSQL_PORT (default 3307) with user/pass/db = test/test/test
+ *   - MySQL on E2E_MYSQL_PORT (default 3307) with user/pass/db = dev/dev/dev
  *   - lagun serve on http://127.0.0.1:8080
  *
  * Set environment variables to override:
  *   E2E_MYSQL_HOST, E2E_MYSQL_PORT, E2E_MYSQL_USER, E2E_MYSQL_PASS
  */
 import { test as base, expect, type Page } from './coverage-fixture'
+import type { Locator } from '@playwright/test'
 
 export const E2E_HOST = process.env.E2E_MYSQL_HOST ?? '127.0.0.1'
 export const E2E_PORT = parseInt(process.env.E2E_MYSQL_PORT ?? '3306')
@@ -19,6 +20,19 @@ export const runShortcut = process.platform === 'darwin' ? 'Meta+Enter' : 'Contr
 /** Use center rows: selection checkboxes live in AG Grid's pinned-left container. */
 export function dataGridRows(page: Page) {
   return page.locator('.ag-center-cols-container .ag-row')
+}
+
+/** Replace text after the grid finishes positioning the inline editor's caret. */
+export async function replaceInlineCellText(editor: Locator, value: string) {
+  await expect(editor).toBeFocused()
+  // A double click initially selects the existing text. The grid collapses
+  // that selection on the next frame, which can interrupt Playwright's fill.
+  await expect.poll(() => editor.evaluate(element => {
+    const input = element as HTMLInputElement
+    return input.selectionStart === input.value.length && input.selectionEnd === input.value.length
+  })).toBe(true)
+  await editor.fill(value)
+  await expect(editor).toHaveValue(value)
 }
 
 /** Create a session via the API and return its ID. */
@@ -44,7 +58,9 @@ export async function createTestSession(page: Page): Promise<string> {
       password: E2E_PASS,
     },
   })
+  if (!res.ok()) throw new Error(`create session failed: ${await res.text()}`)
   const session = await res.json()
+  expect(session.id).toBeTruthy()
   return session.id
 }
 
@@ -53,33 +69,40 @@ export async function deleteTestSession(page: Page, sessionId: string) {
   await page.request.delete(`/api/v1/sessions/${sessionId}`)
 }
 
+/** Run a setup query and fail the fixture if the database rejected it. */
+async function setupQuery(page: Page, sessionId: string, sql: string) {
+  const response = await page.request.post(`/api/v1/sessions/${sessionId}/query`, {
+    data: { sql },
+  })
+  if (!response.ok()) {
+    throw new Error(`setup query failed: ${await response.text()}`)
+  }
+  const body = await response.json()
+  if (body.error) throw new Error(`setup query failed: ${body.error}`)
+}
+
 /** Seed the e2e_test database with a `products` table. */
 export async function seedDatabase(page: Page, sessionId: string) {
-  // Create the database via a raw query
-  await page.request.post(`/api/v1/sessions/${sessionId}/query`, {
-    data: { sql: 'CREATE DATABASE IF NOT EXISTS `e2e_test`' },
-  })
-  await page.request.post(`/api/v1/sessions/${sessionId}/query`, {
-    data: {
-      sql: `CREATE TABLE IF NOT EXISTS e2e_test.products (
-              id INT AUTO_INCREMENT PRIMARY KEY,
-              title VARCHAR(200) NOT NULL,
-              price DECIMAL(10,2)
-            ) ENGINE=InnoDB`,
-    },
-  })
+  await setupQuery(page, sessionId, 'CREATE DATABASE IF NOT EXISTS `e2e_test`')
+  await setupQuery(
+    page,
+    sessionId,
+    `CREATE TABLE IF NOT EXISTS e2e_test.products (
+       id INT AUTO_INCREMENT PRIMARY KEY,
+       title VARCHAR(200) NOT NULL,
+       price DECIMAL(10,2)
+     ) ENGINE=InnoDB`
+  )
   // Reset before seeding: without this each test appends three more rows to
   // whatever earlier runs left behind, and a spec that asserts on "the first
   // row" is then at the mercy of an unordered SELECT.
-  await page.request.post(`/api/v1/sessions/${sessionId}/query`, {
-    data: { sql: 'TRUNCATE TABLE e2e_test.products' },
-  })
-  await page.request.post(`/api/v1/sessions/${sessionId}/query`, {
-    data: {
-      sql: `INSERT INTO e2e_test.products (title, price)
-            VALUES ('Widget', 9.99), ('Gadget', 19.99), ('Doohickey', 4.99)`,
-    },
-  })
+  await setupQuery(page, sessionId, 'TRUNCATE TABLE e2e_test.products')
+  await setupQuery(
+    page,
+    sessionId,
+    `INSERT INTO e2e_test.products (title, price)
+       VALUES ('Widget', 9.99), ('Gadget', 19.99), ('Doohickey', 4.99)`
+  )
 }
 
 /** Drop the e2e_test database. */
@@ -94,7 +117,7 @@ export async function openProductsDataView(page: Page) {
   await page.goto('/')
 
   await page.locator('span.text-xs.truncate', { hasText: 'E2E Test Session' }).click()
-  await page.getByText('e2e_test', { exact: true }).click()
+  await page.getByRole('button', { name: 'e2e_test', exact: true }).click()
   await page.getByRole('button', { name: 'products', exact: true }).click()
   await page.getByRole('button', { name: 'Data', exact: true }).click()
   await expect(dataGridRows(page).first()).toBeVisible({ timeout: 10_000 })

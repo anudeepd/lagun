@@ -5,28 +5,63 @@ on:
   pull_request:
 
 jobs:
-  python:
-    name: Lint, lock check and backend tests
+  rust:
+    name: Rust checks and integration tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install local MariaDB for Docker-free backend tests
+      - name: Install MariaDB for integration tests
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y mariadb-server
-      - uses: astral-sh/setup-uv@v5
-      - name: Install the project with its dev extra
-        run: uv sync --extra dev
-      - name: Check uv.lock is in sync
-        run: uv lock --check
-      - name: Lint the backend
-        run: uv run ruff check lagun/
-      - name: Run the backend test suite
-        run: uv run pytest tests/ -q
+          sudo apt-get install --no-install-recommends -y mariadb-server apparmor-utils
+
+      - name: Allow the private MariaDB data directory
+        run: |
+          sudo systemctl stop mariadb || true
+          sudo systemctl stop apparmor || true
+          sudo aa-teardown || true
+          sudo aa-complain /usr/sbin/mariadbd || true
+          for profile in /etc/apparmor.d/usr.sbin.mariadbd /etc/apparmor.d/mariadbd; do
+            if [ -f "$profile" ]; then
+              sudo mkdir -p /etc/apparmor.d/disable
+              sudo ln -sf "$profile" /etc/apparmor.d/disable/
+              sudo apparmor_parser -R "$profile" || true
+            fi
+          done
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo clippy --all-targets --features ldap -- -D warnings
+
+      - name: Check LDAP feature
+        run: cargo check --features ldap
+
+      - name: LDAP feature tests
+        run: |
+          cargo test --features ldap --lib -- --test-threads=1
+          cargo test --features ldap,test-faults --test integration embedded_ldap_login_and_admin_policy_are_live -- --ignored
+
+      - name: Unit tests
+        run: cargo test -- --test-threads=1
+
+      - name: Integration tests
+        run: |
+          LAGUN_MYSQL_BASE=/tmp ./scripts/dev-mysql.sh start
+          cargo test --test integration -- --ignored --test-threads=1
 
   frontend:
-    name: Frontend tests
+    name: Frontend tests and build
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -38,7 +73,140 @@ jobs:
           node-version: "22"
           cache: npm
           cache-dependency-path: frontend/package-lock.json
-      - name: Install exactly the locked frontend dependencies
-        run: npm ci
-      - name: Run the frontend test suite
-        run: npm run test
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
+      - name: Coverage thresholds
+        run: npm run test:coverage
+      - run: npm run build
+      - name: Committed bundle is current
+        run: git diff --exit-code -- ../static
+
+      - name: Third-party notices are current
+        working-directory: .
+        run: node scripts/generate-third-party-licenses.mjs --check
+
+  wheel:
+    name: Wheel
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Build the SPA
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          args: --release --out dist
+          manylinux: auto
+      - name: Smoke-test the wheel without LDAP
+        run: node scripts/smoke-wheel.mjs dist
+      - name: Smoke-test the wheel with LDAP configured
+        run: node scripts/smoke-wheel.mjs dist --ldap
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lagun-wheel
+          path: dist/*.whl
+
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --all-targets --features ldap -- -D warnings
+      - name: Unit tests
+        run: cargo test --lib
+      - name: LDAP unit tests
+        run: cargo test --features ldap --lib
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Build the SPA
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          args: --release --out dist
+      - name: Smoke-test the wheel without LDAP
+        run: node scripts/smoke-wheel.mjs dist
+      - name: Smoke-test the wheel with LDAP configured
+        run: node scripts/smoke-wheel.mjs dist --ldap
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lagun-wheel-windows
+          path: dist/*.whl
+
+  e2e:
+    name: Browser end-to-end tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MariaDB for the e2e database
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y mariadb-server apparmor-utils
+
+      - name: Allow the private MariaDB data directory
+        run: |
+          sudo systemctl stop mariadb || true
+          sudo systemctl stop apparmor || true
+          sudo aa-teardown || true
+          sudo aa-complain /usr/sbin/mariadbd || true
+          for profile in /etc/apparmor.d/usr.sbin.mariadbd /etc/apparmor.d/mariadbd; do
+            if [ -f "$profile" ]; then
+              sudo mkdir -p /etc/apparmor.d/disable
+              sudo ln -sf "$profile" /etc/apparmor.d/disable/
+              sudo apparmor_parser -R "$profile" || true
+            fi
+          done
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            e2e/package-lock.json
+
+      - name: Install frontend and e2e dependencies
+        run: |
+          npm ci --prefix frontend
+          npm ci --prefix e2e
+
+      - name: Install browsers
+        working-directory: e2e
+        run: npx playwright install --with-deps chromium firefox
+
+      - name: Run Playwright against the release binary
+        run: LAGUN_MYSQL_BASE=/tmp make e2e

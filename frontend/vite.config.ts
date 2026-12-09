@@ -58,7 +58,7 @@ export default defineConfig({
     },
   },
   build: {
-    outDir: '../lagun/static',
+    outDir: '../static',
     emptyOutDir: true,
     sourcemap: process.env.LAGUN_COVERAGE === '1' ? 'hidden' : false,
     // Vite's default. The four bundled fonts (3 × JetBrains Mono + the Inter

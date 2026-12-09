@@ -5,13 +5,49 @@ All notable changes to Lagun are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.0] - 2026-12-06
 
-### Added
+### Server
+
+- **Rust server.** The Python FastAPI backend is replaced by a single Rust
+  binary that serves the API and the embedded SPA. The SQLite schema, saved
+  connections, Fernet-encrypted passwords, and audit history remain compatible.
+- **LDAPGate proxy mode.** LDAP authentication now uses LDAPGate's standalone
+  reverse proxy and a trusted `X-Forwarded-User` header instead of in-process
+  Python middleware. The admin console still edits `ldap.allowed_users`
+  atomically.
+- **Explicit multi-statement rejection.** `POST /query` rejects a body with
+  more than one statement instead of silently running only the first. The SPA
+  already splits scripts before sending them.
+- **Connection recovery.** A reused MySQL connection is pinged once per
+  health-check interval and replaced once before a request fails.
+- **Stricter database scope checks.** Scoped connections now use a bounded
+  MySQL grammar pass to find table references the token scanner can miss, such
+  as `DELETE ... USING` sources, `DESCRIBE` targets, and CTE bodies. Parse
+  failures fall back to the token scanner, so dumps and executable comments
+  keep working.
+- **Query execution hardening.** Sequential scripts now return every result set
+  from `CALL` and dynamic `EXECUTE`, cancellation works while a query is queued
+  for a pooled connection, and transaction state comes from the server status
+  packet instead of a SQL prefix guess. The editor splitter now honours
+  `DELIMITER` procedure bodies the same way the backend does.
+- **Measured performance.** On an Apple M6 with local MariaDB, idle memory fell
+  from 68 MB to 14.6 MB, `/sessions` throughput rose from 2.3k to 66k req/s,
+  `SELECT 1` from 1.5k to 51k req/s, and a 22 MB export from 0.50 s to 0.08 s.
+  See `docs/BENCHMARKS.md`.
+
+### Removed
+
+- Python packaging, `uv`, Ruff, pytest, and the `lagun` Python package.
+- The embedded Python LDAPGate middleware.
+- The Python differential harness and Python third-party notice generator.
+  The notice check now runs on Node beside the frontend build.
+
+### Frontend
 
 - **JSON row export.** Result and table exports can download or copy displayed and selected rows as JSON. The grid's selection checkbox stays pinned while horizontally scrolling.
 
-### Changed
+### Frontend behavior
 
 - **ES2023 frontend target.** The TypeScript baseline now includes the copying array APIs, and the schema and column pickers use `toSorted()` instead of copying an array before sorting.
 
@@ -41,6 +77,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   remove sliding and scaling while preserving feedback, focus, and keyboard navigation.
 
 ### Fixed
+
+- **Clean test output.** Playwright 1.65 removes Node 26's ESM-loader deprecation, browser data is current, and the Modal portal-root test no longer escapes as an uncaught jsdom error.
 
 - **IME-safe keyboard actions.** Search, find, rename, retention, and connection backup fields now ignore the Enter key that confirms an IME composition, so CJK text is not submitted or saved prematurely.
 

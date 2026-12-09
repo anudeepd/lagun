@@ -106,11 +106,23 @@ export default function TabContent({ tab, active = true }: Props) {
 export function splitStatements(sql: string): string[] {
   const statements: string[] = []
   let current = ''
+  let delimiter = ';'
   let inSingle = false, inDouble = false, inBacktick = false
   let inLineComment = false, inBlockComment = false
 
   for (let i = 0; i < sql.length; i++) {
     const ch = sql[i], next = sql[i + 1]
+    // A DELIMITER command is only recognised between statements, the same way
+    // the backend's streaming splitter handles procedure bodies. Checking the
+    // first letter first avoids slicing the rest of a large script per char.
+    if ((ch === 'D' || ch === 'd') && !inSingle && !inDouble && !inBacktick && !inLineComment && !inBlockComment && current.trim() === '') {
+      const directive = /^[ \t]*DELIMITER[ \t]+(\S+)[^\S\n]*(?:\r?\n|$)/i.exec(sql.slice(i))
+      if (directive) {
+        delimiter = directive[1]
+        i += directive[0].length - 1
+        continue
+      }
+    }
     if (inLineComment) { current += ch; if (ch === '\n') inLineComment = false; continue }
     if (inBlockComment) {
       if (ch === '*' && next === '/') { current += '*/'; i++; inBlockComment = false }
@@ -134,7 +146,13 @@ export function splitStatements(sql: string): string[] {
     if (ch === "'") { inSingle = true; current += ch; continue }
     if (ch === '"') { inDouble = true; current += ch; continue }
     if (ch === '`') { inBacktick = true; current += ch; continue }
-    if (ch === ';') { const t = current.trim(); if (t) statements.push(t); current = ''; continue }
+    if (delimiter !== '' && sql.startsWith(delimiter, i)) {
+      const t = current.trim()
+      if (t) statements.push(t)
+      current = ''
+      i += delimiter.length - 1
+      continue
+    }
     current += ch
   }
   const t = current.trim()
