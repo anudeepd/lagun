@@ -36,7 +36,73 @@ fn build_auth_with(
     directory: Arc<dyn ldapgate::Directory>,
 ) -> anyhow::Result<ldapgate::AuthState> {
     augment(&mut config);
-    create_auth_state(config, directory)
+    let auth = create_auth_state(config, directory)?;
+    Ok(auth.with_login_renderer(Arc::new(render_login_page)))
+}
+
+const LOGIN_TEMPLATE: &str = include_str!("../assets/templates/login.html");
+
+const ERROR_BLOCK_PREFIX: &str = r#"
+      <div class="error" id="login-error" role="alert" tabindex="-1">
+        <svg class="error-icon" aria-hidden="true" width="14" height="14" viewBox="0 0 15 15" fill="none">
+          <path d="M7.5 1a6.5 6.5 0 1 0 0 13A6.5 6.5 0 0 0 7.5 1ZM7 4.5a.5.5 0 0 1 1 0v4a.5.5 0 0 1-1 0v-4Zm.5 6.5a.75.75 0 1 1 0-1.5.75.75 0 0 1 0 1.5Z" fill="currentColor"/>
+        </svg>
+        <span>"#;
+
+const ERROR_BLOCK_SUFFIX: &str = r#"</span>
+      </div>
+    "#;
+
+fn escape_html(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&#39;"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+pub fn render_login_page(context: &ldapgate::LoginRender<'_>) -> String {
+    let error_block = match context.error {
+        Some(message) => format!(
+            "{ERROR_BLOCK_PREFIX}{}{ERROR_BLOCK_SUFFIX}",
+            escape_html(message)
+        ),
+        None => String::new(),
+    };
+    let redirect_input = if context.redirect.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<input type=\"hidden\" name=\"redirect\" value=\"{}\">",
+            escape_html(context.redirect)
+        )
+    };
+    let (username_attrs, password_attrs, has_error) = if context.error.is_some() {
+        (
+            " aria-describedby=\"login-error\" aria-invalid=\"true\"",
+            " aria-describedby=\"login-error\" aria-invalid=\"true\"",
+            "true",
+        )
+    } else {
+        (" autofocus", "", "false")
+    };
+    LOGIN_TEMPLATE
+        .replace("__APP_NAME__", &escape_html(context.app_name))
+        .replace("__CSRF_NONCE__", &escape_html(context.nonce))
+        .replace("__ERROR_BLOCK__", &error_block)
+        .replace("__LOGIN_PATH__", &escape_html(context.action))
+        .replace("__REDIRECT_INPUT__", &redirect_input)
+        .replace("__CSRF_TOKEN__", &escape_html(context.csrf))
+        .replace("__USERNAME_ATTRS__", username_attrs)
+        .replace("__PASSWORD_ATTRS__", password_attrs)
+        .replace("__HAS_ERROR__", has_error)
 }
 
 // AuthState::new re-validates a config that build_auth already validated, so
@@ -152,12 +218,46 @@ mod tests {
                 .verify(&grant.token, "127.0.0.1|test")
                 .is_ok()
         );
-        assert_eq!(auth.sessions().revoke_user("alice"), 1);
+        assert_eq!(auth.revoke_user("alice"), 1);
         assert!(
             auth.sessions()
                 .verify(&grant.token, "127.0.0.1|test")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn login_page_renders_custom_theme_and_escapes_context() {
+        let initial = render_login_page(&ldapgate::LoginRender {
+            app_name: "Lagun",
+            action: "/_auth/login",
+            csrf: "csrf-token",
+            redirect: "",
+            error: None,
+            nonce: "nonce-1",
+        });
+        assert!(initial.contains("<title>Sign in — Lagun</title>"));
+        assert!(initial.contains("const hasError = false;"));
+        assert!(initial.contains("lagun:login:username"));
+        assert!(initial.contains("autofocus required"));
+        assert!(!initial.contains("name=\"redirect\""));
+        assert!(!initial.contains("id=\"login-error\""));
+
+        let failed = render_login_page(&ldapgate::LoginRender {
+            app_name: "Lagun <Ops>",
+            action: "/_auth/login?a=1&b=2",
+            csrf: "tok'\"<>",
+            redirect: "/?tab=1&x=\"2\"",
+            error: Some("Bad <creds> & 'quote'"),
+            nonce: "nonce-2",
+        });
+        assert!(failed.contains("<title>Sign in — Lagun &lt;Ops&gt;</title>"));
+        assert!(failed.contains("action=\"/_auth/login?a=1&amp;b=2\""));
+        assert!(failed.contains("value=\"/?tab=1&amp;x=&quot;2&quot;\""));
+        assert!(failed.contains("value=\"tok&#39;&quot;&lt;&gt;\""));
+        assert!(failed.contains("Bad &lt;creds&gt; &amp; &#39;quote&#39;"));
+        assert!(failed.contains("const hasError = true;"));
+        assert!(!failed.contains("autofocus required"));
     }
 
     fn ldap_config(path: std::path::PathBuf) -> crate::config::LdapConfig {

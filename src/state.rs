@@ -166,10 +166,7 @@ impl AppState {
         })
     }
 
-    // The built-in directory accepts every validated username list; an error
-    // here requires a custom Directory implementation.
     #[cfg(feature = "ldap")]
-    #[cfg_attr(coverage_nightly, coverage(off))]
     pub fn apply_ldap_allowlist(&self, users: &[String]) -> Result<(), String> {
         if let Some(auth) = &self.ldap_auth {
             auth.replace_allowed_users(users)
@@ -183,7 +180,7 @@ impl AppState {
         {
             self.ldap_auth
                 .as_ref()
-                .map(|auth| auth.sessions().revoke_user(username))
+                .map(|auth| auth.revoke_user(username))
                 .unwrap_or(0)
         }
         #[cfg(not(feature = "ldap"))]

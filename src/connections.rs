@@ -23,7 +23,7 @@ struct ConnectionEntry {
     #[serde(default)]
     host: Option<String>,
     #[serde(default)]
-    port: Option<serde_yaml::Value>,
+    port: Option<serde_norway::Value>,
     #[serde(default)]
     username: Option<String>,
     #[serde(default)]
@@ -31,7 +31,7 @@ struct ConnectionEntry {
     #[serde(default)]
     default_db: Option<String>,
     #[serde(default)]
-    query_limit: Option<serde_yaml::Value>,
+    query_limit: Option<serde_norway::Value>,
     #[serde(default)]
     ssl_enabled: Option<bool>,
     #[serde(default)]
@@ -54,7 +54,7 @@ pub async fn sync_connections_config(
         .await
         .map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))?;
     let file: ConnectionsFile =
-        serde_yaml::from_str(&raw).map_err(|error| anyhow::anyhow!("invalid YAML: {error}"))?;
+        serde_norway::from_str(&raw).map_err(|error| anyhow::anyhow!("invalid YAML: {error}"))?;
     for entry in file.connections {
         let key = entry.id.filter(|value| !value.is_empty()).ok_or_else(|| {
             anyhow::anyhow!("each connection needs id, password_env, and allowed_users")
@@ -115,7 +115,7 @@ pub async fn sync_connections_config(
     Ok(())
 }
 
-fn parse_int(value: Option<&serde_yaml::Value>, default: i64) -> Result<i64, ()> {
+fn parse_int(value: Option<&serde_norway::Value>, default: i64) -> Result<i64, ()> {
     let Some(value) = value else {
         return Ok(default);
     };
@@ -419,14 +419,14 @@ mod tests {
     fn integers_accept_numbers_and_strings() {
         assert_eq!(parse_int(None, 7).unwrap(), 7);
         assert_eq!(
-            parse_int(Some(&serde_yaml::Value::Number(3.into())), 7).unwrap(),
+            parse_int(Some(&serde_norway::Value::Number(3.into())), 7).unwrap(),
             3
         );
         assert_eq!(
-            parse_int(Some(&serde_yaml::Value::String(" 9 ".into())), 7).unwrap(),
+            parse_int(Some(&serde_norway::Value::String(" 9 ".into())), 7).unwrap(),
             9
         );
-        assert!(parse_int(Some(&serde_yaml::Value::String("x".into())), 7).is_err());
-        assert!(parse_int(Some(&serde_yaml::Value::Bool(true)), 7).is_err());
+        assert!(parse_int(Some(&serde_norway::Value::String("x".into())), 7).is_err());
+        assert!(parse_int(Some(&serde_norway::Value::Bool(true)), 7).is_err());
     }
 }

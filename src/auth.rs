@@ -64,7 +64,7 @@ struct LdapDocument {
 #[derive(Debug, Deserialize)]
 struct LdapSection {
     #[serde(default)]
-    allowed_users: Option<Vec<serde_yaml::Value>>,
+    allowed_users: Option<Vec<serde_norway::Value>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -260,7 +260,7 @@ impl LdapPolicyStore {
         let (raw, fingerprint) = self
             .read_raw()
             .map_err(|error| error.message().to_string())?;
-        let document: LdapDocument = serde_yaml::from_slice(&raw)
+        let document: LdapDocument = serde_norway::from_slice(&raw)
             .map_err(|_| "LDAP configuration is not valid YAML".to_string())?;
         if document.ldap.is_none() {
             return Err("LDAP configuration must contain a mapping at ldap".to_string());
@@ -270,7 +270,7 @@ impl LdapPolicyStore {
 
     pub fn snapshot(&self) -> Result<PolicySnapshot, PolicyError> {
         let (raw, fingerprint) = self.read_raw()?;
-        let document: serde_yaml::Value = serde_yaml::from_slice(&raw)
+        let document: serde_norway::Value = serde_norway::from_slice(&raw)
             .map_err(|_| PolicyError::Invalid("LDAP configuration is not valid YAML".into()))?;
         let allowed = allowed_list(&document)?;
         Ok(PolicySnapshot {
@@ -285,6 +285,19 @@ impl LdapPolicyStore {
         enabled: bool,
         expected_fingerprint: Option<&str>,
     ) -> Result<PolicyMutation, PolicyError> {
+        self.mutate_with(username, enabled, expected_fingerprint, |_| Ok(()))
+    }
+
+    pub fn mutate_with<F>(
+        &self,
+        username: &str,
+        enabled: bool,
+        expected_fingerprint: Option<&str>,
+        apply: F,
+    ) -> Result<PolicyMutation, PolicyError>
+    where
+        F: FnOnce(&[String]) -> Result<(), PolicyError>,
+    {
         let path = self.path()?.to_path_buf();
         if path.is_symlink() {
             return Err(PolicyError::Unavailable(
@@ -297,15 +310,9 @@ impl LdapPolicyStore {
                 .and_then(|name| name.to_str())
                 .unwrap_or("ldapgate.yaml")
         ));
-        let lock_file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-            .map_err(|_| {
-                PolicyError::Unavailable("LDAP configuration lock is unavailable".into())
-            })?;
+        let lock_file = open_private_policy_file(&lock_path, false).map_err(|_| {
+            PolicyError::Unavailable("LDAP configuration lock is unavailable".into())
+        })?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -318,18 +325,22 @@ impl LdapPolicyStore {
         }
         lock_policy_file(&lock_file)?;
 
-        let result = self.mutate_locked(&path, username, enabled, expected_fingerprint);
+        let result = self.mutate_locked(&path, username, enabled, expected_fingerprint, apply);
         let _ = fs2::FileExt::unlock(&lock_file);
         result
     }
 
-    fn mutate_locked(
+    fn mutate_locked<F>(
         &self,
         path: &Path,
         username: &str,
         enabled: bool,
         expected_fingerprint: Option<&str>,
-    ) -> Result<PolicyMutation, PolicyError> {
+        apply: F,
+    ) -> Result<PolicyMutation, PolicyError>
+    where
+        F: FnOnce(&[String]) -> Result<(), PolicyError>,
+    {
         let raw = std::fs::read(path)
             .map_err(|_| PolicyError::Unavailable("LDAP configuration cannot be read".into()))?;
         let current_fingerprint = hex::encode(Sha256::digest(&raw));
@@ -340,7 +351,7 @@ impl LdapPolicyStore {
                 "LDAP configuration changed; reload policy before retrying".into(),
             ));
         }
-        let mut document: serde_yaml::Value = serde_yaml::from_slice(&raw)
+        let mut document: serde_norway::Value = serde_norway::from_slice(&raw)
             .map_err(|_| PolicyError::Invalid("LDAP configuration is not valid YAML".into()))?;
         let allowed = mutate_allowed(&mut document, username, enabled)?;
         if injected_failure("render") {
@@ -348,7 +359,7 @@ impl LdapPolicyStore {
                 "LDAP configuration could not be rendered".into(),
             ));
         }
-        let rendered = serde_yaml::to_string(&document)
+        let rendered = serde_norway::to_string(&document)
             .expect("a YAML value always serializes")
             .into_bytes();
         let backup_id = format!(
@@ -360,53 +371,16 @@ impl LdapPolicyStore {
             &current_fingerprint[..12]
         );
         let backup = path.with_file_name(&backup_id);
-        std::fs::copy(path, &backup).map_err(|_| {
+        let mut backup_file = open_private_policy_file(&backup, true).map_err(|_| {
             PolicyError::Unavailable("LDAP configuration could not be replaced safely".into())
         })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o600));
+        write_policy_file(&mut backup_file, &raw)?;
+        sync_policy_file(&backup_file)?;
+        write_temp_and_rename(path, &rendered, true)?;
+        if let Err(error) = apply(&allowed) {
+            let _ = write_temp_and_rename(path, &raw, false);
+            return Err(error);
         }
-        let file_name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("ldapgate.yaml");
-        let temp = path.with_file_name(format!(".{file_name}.{}", std::process::id()));
-        {
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options.open(&temp).map_err(|_| {
-                PolicyError::Unavailable("LDAP configuration could not be replaced safely".into())
-            })?;
-            if injected_failure("write") {
-                return Err(PolicyError::Unavailable(
-                    "LDAP configuration could not be replaced safely".into(),
-                ));
-            }
-            write_policy_file(&mut file, &rendered)?;
-            if injected_failure("sync") {
-                return Err(PolicyError::Unavailable(
-                    "LDAP configuration could not be replaced safely".into(),
-                ));
-            }
-            sync_policy_file(&file)?;
-        }
-        #[cfg(feature = "test-faults")]
-        if let Ok(millis) = std::env::var("LAGUN_TEST_POLICY_RENAME_DELAY_MS")
-            && let Ok(millis) = millis.parse::<u64>()
-        {
-            std::thread::sleep(std::time::Duration::from_millis(millis));
-        }
-        std::fs::rename(&temp, path).map_err(|_| {
-            let _ = std::fs::remove_file(&temp);
-            PolicyError::Unavailable("LDAP configuration could not be replaced safely".into())
-        })?;
         let new_fingerprint = hex::encode(Sha256::digest(&rendered));
         Ok(PolicyMutation {
             fingerprint: new_fingerprint,
@@ -414,6 +388,59 @@ impl LdapPolicyStore {
             allowed_users: allowed,
         })
     }
+}
+
+fn open_private_policy_file(path: &Path, truncate: bool) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true);
+    if truncate {
+        options.truncate(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+fn write_temp_and_rename(
+    path: &Path,
+    bytes: &[u8],
+    allow_fault_hooks: bool,
+) -> Result<(), PolicyError> {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("ldapgate.yaml");
+    let temp = path.with_file_name(format!(".{file_name}.{}", std::process::id()));
+    {
+        let mut file = open_private_policy_file(&temp, true).map_err(|_| {
+            PolicyError::Unavailable("LDAP configuration could not be replaced safely".into())
+        })?;
+        if allow_fault_hooks && injected_failure("write") {
+            return Err(PolicyError::Unavailable(
+                "LDAP configuration could not be replaced safely".into(),
+            ));
+        }
+        write_policy_file(&mut file, bytes)?;
+        if allow_fault_hooks && injected_failure("sync") {
+            return Err(PolicyError::Unavailable(
+                "LDAP configuration could not be replaced safely".into(),
+            ));
+        }
+        sync_policy_file(&file)?;
+    }
+    #[cfg(feature = "test-faults")]
+    if allow_fault_hooks {
+        crate::crypto::wait_for_fault_hook_release("LAGUN_TEST_POLICY_RENAME_RENDEZVOUS", path);
+    }
+    #[cfg(not(feature = "test-faults"))]
+    let _ = allow_fault_hooks;
+    std::fs::rename(&temp, path).map_err(|_| {
+        let _ = std::fs::remove_file(&temp);
+        PolicyError::Unavailable("LDAP configuration could not be replaced safely".into())
+    })
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -438,14 +465,14 @@ fn sync_policy_file(file: &std::fs::File) -> Result<(), PolicyError> {
 }
 
 fn mutate_allowed(
-    document: &mut serde_yaml::Value,
+    document: &mut serde_norway::Value,
     username: &str,
     enabled: bool,
 ) -> Result<Vec<String>, PolicyError> {
     let ldap = document.get_mut("ldap").ok_or_else(|| {
         PolicyError::Invalid("LDAP configuration must contain a mapping at ldap".into())
     })?;
-    let key = serde_yaml::Value::String("allowed_users".into());
+    let key = serde_norway::Value::String("allowed_users".into());
     let value = ldap
         .as_mapping_mut()
         .and_then(|mapping| mapping.get_mut(&key))
@@ -471,16 +498,16 @@ fn mutate_allowed(
     } else {
         allowed.retain(|item| item.to_lowercase() != folded);
     }
-    *value = serde_yaml::Value::Sequence(
+    *value = serde_norway::Value::Sequence(
         allowed
             .iter()
-            .map(|item| serde_yaml::Value::String(item.clone()))
+            .map(|item| serde_norway::Value::String(item.clone()))
             .collect(),
     );
     Ok(allowed)
 }
 
-fn allowed_list(document: &serde_yaml::Value) -> Result<Vec<String>, PolicyError> {
+fn allowed_list(document: &serde_norway::Value) -> Result<Vec<String>, PolicyError> {
     let ldap = document.get("ldap").ok_or_else(|| {
         PolicyError::Invalid("LDAP configuration must contain a mapping at ldap".into())
     })?;
@@ -507,17 +534,17 @@ pub fn valid_username(value: &str) -> bool {
 mod policy_tests {
     use super::*;
 
-    fn policy(users: &[&str]) -> serde_yaml::Value {
-        serde_yaml::Value::Mapping(
+    fn policy(users: &[&str]) -> serde_norway::Value {
+        serde_norway::Value::Mapping(
             [(
-                serde_yaml::Value::String("ldap".into()),
-                serde_yaml::Value::Mapping(
+                serde_norway::Value::String("ldap".into()),
+                serde_norway::Value::Mapping(
                     [(
-                        serde_yaml::Value::String("allowed_users".into()),
-                        serde_yaml::Value::Sequence(
+                        serde_norway::Value::String("allowed_users".into()),
+                        serde_norway::Value::Sequence(
                             users
                                 .iter()
-                                .map(|user| serde_yaml::Value::String((*user).into()))
+                                .map(|user| serde_norway::Value::String((*user).into()))
                                 .collect(),
                         ),
                     )]
@@ -544,7 +571,7 @@ mod policy_tests {
 
     #[test]
     fn policy_shapes_are_validated() {
-        let mut missing = serde_yaml::Value::Mapping(Default::default());
+        let mut missing = serde_norway::Value::Mapping(Default::default());
         assert!(mutate_allowed(&mut missing, "alice", true).is_err());
         assert!(allowed_list(&missing).is_err());
         let mut wrong = policy(&[]);
@@ -553,8 +580,8 @@ mod policy_tests {
             .and_then(|value| value.as_mapping_mut())
             .expect("ldap mapping")
             .insert(
-                serde_yaml::Value::String("allowed_users".into()),
-                serde_yaml::Value::String("alice".into()),
+                serde_norway::Value::String("allowed_users".into()),
+                serde_norway::Value::String("alice".into()),
             );
         assert!(mutate_allowed(&mut wrong, "alice", true).is_err());
         assert!(allowed_list(&wrong).is_err());
@@ -563,7 +590,7 @@ mod policy_tests {
             .get_mut("ldap")
             .and_then(|value| value.as_mapping_mut())
             .expect("ldap mapping")
-            .remove(serde_yaml::Value::String("allowed_users".into()));
+            .remove(serde_norway::Value::String("allowed_users".into()));
         assert!(mutate_allowed(&mut missing_key, "alice", true).is_err());
         assert!(allowed_list(&missing_key).is_err());
     }
@@ -857,30 +884,53 @@ mod tests {
 
     #[cfg(all(unix, feature = "test-faults"))]
     #[test]
+    #[serial]
     fn rename_races_report_unavailable() {
         use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::tempdir().unwrap();
+        let signal_directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("ldapgate.yaml");
+        let signal = signal_directory.path().join("rename-signal");
         write_config(&path, "ldap:\n  allowed_users:\n    - alice\n");
-        let store = LdapPolicyStore::new(Some(path));
-        unsafe { std::env::set_var("LAGUN_TEST_POLICY_RENAME_DELAY_MS", "300") };
+        let store = LdapPolicyStore::new(Some(path.clone()));
+        unsafe {
+            std::env::set_var(
+                "LAGUN_TEST_POLICY_RENAME_RENDEZVOUS",
+                format!("{}\n{}", path.display(), signal.display()),
+            )
+        };
         let race_directory = directory.path().to_path_buf();
+        let race_signal = signal.clone();
         let racer = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            crate::crypto::wait_for_fault_hook_signal(&race_signal);
             std::fs::set_permissions(&race_directory, std::fs::Permissions::from_mode(0o555))
                 .unwrap();
+            std::fs::remove_dir(&race_signal).unwrap();
         });
         let result = store.mutate("bob", true, None);
         racer.join().unwrap();
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-        unsafe { std::env::remove_var("LAGUN_TEST_POLICY_RENAME_DELAY_MS") };
+        unsafe { std::env::remove_var("LAGUN_TEST_POLICY_RENAME_RENDEZVOUS") };
         assert!(matches!(result, Err(PolicyError::Unavailable(_))));
+    }
 
-        // A malformed delay is ignored instead of failing the mutation.
-        unsafe { std::env::set_var("LAGUN_TEST_POLICY_RENAME_DELAY_MS", "not-a-number") };
-        let result = store.mutate("carol", true, None);
-        unsafe { std::env::remove_var("LAGUN_TEST_POLICY_RENAME_DELAY_MS") };
-        assert!(result.is_ok(), "{result:?}");
+    #[test]
+    fn failed_live_apply_rolls_back_policy_atomically() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("ldapgate.yaml");
+        write_config(&path, "ldap:\n  allowed_users:\n    - alice\n");
+        let store = LdapPolicyStore::new(Some(path.clone()));
+        let result = store.mutate_with("alice", false, None, |_| {
+            Err(PolicyError::Unavailable("rejected live".into()))
+        });
+        assert!(matches!(result, Err(PolicyError::Unavailable(_))));
+        assert_eq!(store.snapshot().unwrap().allowed_users, vec!["alice"]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 
     #[cfg(unix)]

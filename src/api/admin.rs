@@ -173,22 +173,24 @@ pub async fn add_user(
         return Err(ApiError::unprocessable("expected_fingerprint is too long"));
     }
     let policy = ldap.policy.clone();
-    let policy_path = ldap.policy.path().map_err(policy_error)?.to_path_buf();
-    let original = tokio::fs::read(&policy_path)
-        .await
-        .map_err(|error| ApiError::service_unavailable(error.to_string()))?;
     let username_for_policy = username.clone();
     let expected = payload.expected_fingerprint.clone();
+    let state_for_apply = Arc::clone(&state);
     let mutation = tokio::task::spawn_blocking(move || {
         injected_policy_panic();
-        policy.mutate(&username_for_policy, true, expected.as_deref())
+        policy.mutate_with(&username_for_policy, true, expected.as_deref(), |allowed| {
+            apply_live_allowlist(&state_for_apply, allowed)
+        })
     })
     .await
     .map_err(|error| ApiError::internal(error.to_string()))?
     .map_err(policy_error)?;
-    apply_live_policy(&state, &policy_path, &original, &mutation.allowed_users).await?;
     ldap.apply_mutation(mutation.allowed_users, mutation.fingerprint.clone());
-    state.restore_ldap_user(&username);
+    let state_for_restore = Arc::clone(&state);
+    let username_for_restore = username.clone();
+    tokio::task::spawn_blocking(move || state_for_restore.restore_ldap_user(&username_for_restore))
+        .await
+        .expect("restore LDAP user task");
     Ok(Json(AdminUserAddResult {
         ok: true,
         username,
@@ -222,22 +224,29 @@ pub async fn remove_user(
         .as_ref()
         .and_then(|Json(payload)| payload.expected_fingerprint.as_deref());
     let policy = ldap.policy.clone();
-    let policy_path = ldap.policy.path().map_err(policy_error)?.to_path_buf();
-    let original = tokio::fs::read(&policy_path)
-        .await
-        .map_err(|error| ApiError::service_unavailable(error.to_string()))?;
     let username_for_policy = username.clone();
     let expected = expected.map(str::to_string);
+    let state_for_apply = Arc::clone(&state);
     let mutation = tokio::task::spawn_blocking(move || {
         injected_policy_panic();
-        policy.mutate(&username_for_policy, false, expected.as_deref())
+        policy.mutate_with(
+            &username_for_policy,
+            false,
+            expected.as_deref(),
+            |allowed| apply_live_allowlist(&state_for_apply, allowed),
+        )
     })
     .await
     .map_err(|error| ApiError::internal(error.to_string()))?
     .map_err(policy_error)?;
-    apply_live_policy(&state, &policy_path, &original, &mutation.allowed_users).await?;
     ldap.apply_mutation(mutation.allowed_users, mutation.fingerprint.clone());
-    let revoked_sessions = state.revoke_ldap_sessions(&username);
+    let state_for_revoke = Arc::clone(&state);
+    let username_for_revoke = username.clone();
+    let revoked_sessions = tokio::task::spawn_blocking(move || {
+        state_for_revoke.revoke_ldap_sessions(&username_for_revoke)
+    })
+    .await
+    .expect("revoke LDAP sessions task");
     Ok(Json(AdminUserRemovalResult {
         ok: true,
         username,
@@ -248,32 +257,23 @@ pub async fn remove_user(
     }))
 }
 
-// The built-in directory cannot reject this validated list, so the rollback
-// arm needs a custom Directory implementation.
 #[cfg(feature = "ldap")]
-#[cfg_attr(coverage_nightly, coverage(off))]
-async fn apply_live_policy(
+fn apply_live_allowlist(
     state: &AppState,
-    policy_path: &std::path::Path,
-    original: &[u8],
     allowed: &[String],
-) -> Result<(), ApiError> {
-    if let Err(error) = state.apply_ldap_allowlist(allowed) {
-        let _ = tokio::fs::write(policy_path, original).await;
-        return Err(ApiError::service_unavailable(format!(
+) -> Result<(), crate::auth::PolicyError> {
+    state.apply_ldap_allowlist(allowed).map_err(|error| {
+        crate::auth::PolicyError::Unavailable(format!(
             "LDAP configuration could not be applied live: {error}"
-        )));
-    }
-    Ok(())
+        ))
+    })
 }
 
 #[cfg(not(feature = "ldap"))]
-async fn apply_live_policy(
+fn apply_live_allowlist(
     _state: &AppState,
-    _policy_path: &std::path::Path,
-    _original: &[u8],
     _allowed: &[String],
-) -> Result<(), ApiError> {
+) -> Result<(), crate::auth::PolicyError> {
     Ok(())
 }
 
@@ -562,5 +562,77 @@ mod tests {
         );
         assert!(parse_optional_range(&params, "optional_bad", 1, 10).is_err());
         assert!(parse_optional_range(&params, "high", 1, 10).is_err());
+    }
+
+    #[cfg(feature = "ldap")]
+    #[tokio::test]
+    async fn remove_last_allowed_user_fails_closed_and_rolls_back() {
+        let directory = tempfile::tempdir().unwrap();
+        let policy_path = directory.path().join("ldapgate.yaml");
+        std::fs::write(&policy_path, include_str!("../../tests/fixtures/ldap.yaml")).unwrap();
+        let config = Arc::new(crate::config::Config {
+            db_path: directory.path().join("lagun.db"),
+            sqlite_busy: std::time::Duration::from_millis(10),
+            sqlite_pool_size: 1,
+            audit_warning_interval: std::time::Duration::from_secs(60),
+            pool_max_size: 1,
+            global_connection_limit: 1,
+            acquire_timeout: std::time::Duration::from_secs(1),
+            pool_idle: std::time::Duration::from_secs(1),
+            pool_reap_interval: std::time::Duration::from_secs(1),
+            pool_close_grace: std::time::Duration::from_secs(1),
+            db_healthcheck_interval: std::time::Duration::from_secs(1),
+            query_max_runtime: std::time::Duration::from_secs(1),
+            query_max_result_rows: 10,
+            export_max_runtime: std::time::Duration::from_secs(1),
+            export_max_concurrency: 1,
+            export_queue_timeout: std::time::Duration::from_secs(1),
+            bulk_max_statements: 1,
+            bulk_max_body_bytes: 1024,
+            bulk_max_statement_bytes: 1024,
+            bulk_lock_wait_timeout: 1,
+            bulk_max_runtime: std::time::Duration::from_secs(1),
+            import_max_file_bytes: 1024,
+            import_max_runtime: std::time::Duration::from_secs(1),
+            import_max_batch_bytes: 1024,
+            import_max_statement_bytes: 1024,
+            allowed_db_hosts: Vec::new(),
+            ldap: Some(crate::config::LdapConfig {
+                proxy_mode: false,
+                config_path: policy_path,
+                trusted_proxies: vec![],
+                user_header: "x-forwarded-user".into(),
+                admin_users: vec!["bob".into()],
+                connections_config: None,
+            }),
+            log_file: None,
+            dev: false,
+            static_dir: None,
+            crypto: crate::config::CryptoConfig {
+                keyring_service: "lagun-admin-test".into(),
+                keyring_account: "unused".into(),
+                fallback_key_path: directory.path().join("master.key"),
+                disable_keyring: true,
+            },
+        });
+        let state = AppState::new(config).await.unwrap();
+        let admin = Identity {
+            username: Some("bob".into()),
+            admin: true,
+        };
+        let error = remove_user(
+            State(state.clone()),
+            Extension(admin),
+            Path("alice".to_string()),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            state.ldap.as_ref().unwrap().allowed_users(),
+            vec!["alice".to_string()]
+        );
+        state.shutdown().await;
     }
 }

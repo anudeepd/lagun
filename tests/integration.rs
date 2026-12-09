@@ -850,6 +850,7 @@ proxy:
         .text()
         .await
         .expect("login page body");
+    assert!(page.contains("lagun:login:username"), "{page}");
     let csrf = page
         .split("name=\"csrf_token\" value=\"")
         .nth(1)

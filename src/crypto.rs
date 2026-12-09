@@ -197,7 +197,7 @@ fn load_keyring_key_with(
 }
 
 #[cfg(feature = "test-faults")]
-fn wait_for_fault_hook_release(variable: &str, path: &Path) {
+pub(crate) fn wait_for_fault_hook_release(variable: &str, path: &Path) {
     let Ok(spec) = std::env::var(variable) else {
         return;
     };
@@ -214,6 +214,19 @@ fn wait_for_fault_hook_release(variable: &str, path: &Path) {
         assert!(
             std::time::Instant::now() < deadline,
             "fault hook {variable} timed out"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+#[cfg(all(test, feature = "test-faults"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub(crate) fn wait_for_fault_hook_signal(signal: &std::path::Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !signal.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "fault hook signal timed out"
         );
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
@@ -741,18 +754,6 @@ mod tests {
         remover.join().unwrap();
         unsafe { std::env::remove_var("LAGUN_TEST_KEY_FILE_REMOVE_RACE_RENDEZVOUS") };
         assert!(Fernet::new(&key).is_some());
-    }
-
-    #[cfg(feature = "test-faults")]
-    fn wait_for_fault_hook_signal(signal: &std::path::Path) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !signal.exists() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "fault hook signal timed out"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
     }
 
     #[cfg(feature = "test-faults")]
