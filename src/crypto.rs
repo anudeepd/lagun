@@ -162,6 +162,26 @@ trait KeyringStore {
 
 struct OsKeyring;
 
+#[cfg(target_os = "windows")]
+impl KeyringStore for OsKeyring {
+    fn get(&self, service: &str, account: &str) -> Result<Option<String>, keyring::Error> {
+        let user_target = format!("{account}@{service}");
+        for target in [service, user_target.as_str()] {
+            if let Some(value) = keyring_password(
+                keyring::Entry::new_with_target(target, service, account)?.get_password(),
+            )? {
+                return Ok(Some(value));
+            }
+        }
+        keyring_password(keyring::Entry::new(service, account)?.get_password())
+    }
+
+    fn set(&self, service: &str, account: &str, value: &str) -> Result<(), keyring::Error> {
+        keyring::Entry::new_with_target(service, service, account)?.set_password(value)
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
 impl KeyringStore for OsKeyring {
     fn get(&self, service: &str, account: &str) -> Result<Option<String>, keyring::Error> {
         keyring_password(keyring::Entry::new(service, account)?.get_password())
@@ -182,16 +202,24 @@ fn keyring_password(
     }
 }
 
+fn existing_valid_key_file(path: &Path) -> Option<String> {
+    read_key_file(path)
+        .ok()
+        .flatten()
+        .filter(|key| Fernet::new(key).is_some())
+}
+
 fn load_keyring_key_with(
     config: &CryptoConfig,
     keyring: &dyn KeyringStore,
 ) -> Result<String, keyring::Error> {
     match keyring.get(&config.keyring_service, &config.keyring_account)? {
-        Some(value) if !value.trim().is_empty() => Ok(value),
+        Some(value) if !value.trim().is_empty() => Ok(value.trim().to_string()),
         Some(_) | None => {
-            let generated = Fernet::generate_key();
-            keyring.set(&config.keyring_service, &config.keyring_account, &generated)?;
-            Ok(generated)
+            let key = existing_valid_key_file(&config.fallback_key_path)
+                .unwrap_or_else(Fernet::generate_key);
+            keyring.set(&config.keyring_service, &config.keyring_account, &key)?;
+            Ok(key)
         }
     }
 }
@@ -671,6 +699,56 @@ mod tests {
         let config = config(&directory);
         let valid = FakeKeyring::new(Some(&Fernet::generate_key()));
         assert!(load_or_create_fernet_with(&config, &valid).is_some());
+    }
+
+    #[test]
+    fn empty_keyring_adopts_existing_fallback_key_file_instead_of_rotating() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = config(&directory);
+        let pre_rust_key = Fernet::generate_key();
+        std::fs::write(&config.fallback_key_path, &pre_rust_key).unwrap();
+        let pre_rust_token = Fernet::new(&pre_rust_key).unwrap().encrypt(b"db-secret");
+
+        let keyring = FakeKeyring::new(None);
+        let fernet = load_or_create_fernet_with(&config, &keyring).expect("master key");
+        assert_eq!(fernet.decrypt(&pre_rust_token).unwrap(), b"db-secret");
+        assert_eq!(
+            keyring.value.lock().unwrap().as_deref(),
+            Some(pre_rust_key.as_str())
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config.fallback_key_path).unwrap(),
+            pre_rust_key
+        );
+
+        // If the keyring write fails, file_fernet still loads the pre-Rust file.
+        let readonly_keyring = FakeKeyring::fail_set();
+        let fallback = load_or_create_fernet_with(&config, &readonly_keyring).expect("fallback");
+        assert_eq!(fallback.decrypt(&pre_rust_token).unwrap(), b"db-secret");
+
+        // Malformed fallback files are ignored and replaced with a fresh key in the keyring.
+        std::fs::write(&config.fallback_key_path, "not-a-fernet-key").unwrap();
+        let fresh_keyring = FakeKeyring::new(None);
+        let fresh = load_keyring_key_with(&config, &fresh_keyring).expect("fresh key");
+        assert_ne!(fresh, "not-a-fernet-key");
+        assert!(Fernet::new(&fresh).is_some());
+        assert_eq!(
+            fresh_keyring.value.lock().unwrap().as_deref(),
+            Some(fresh.as_str())
+        );
+
+        // Whitespace-padded keyring values are trimmed on read.
+        let padded = FakeKeyring::new(Some(&format!("  {pre_rust_key}\n")));
+        assert_eq!(
+            load_keyring_key_with(&config, &padded).unwrap(),
+            pre_rust_key
+        );
+
+        // Unreadable fallback paths (e.g. a directory) fall back to generating a key.
+        let mut dir_config = config.clone();
+        dir_config.fallback_key_path = directory.path().to_path_buf();
+        let dir_key = load_keyring_key_with(&dir_config, &FakeKeyring::new(None)).expect("dir key");
+        assert!(Fernet::new(&dir_key).is_some());
     }
 
     #[tokio::test]

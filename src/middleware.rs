@@ -18,6 +18,7 @@ use crate::error::ApiError;
 use crate::state::AppState;
 
 pub const APP_CSP: &str = "default-src 'self'; base-uri 'self'; connect-src 'self'; font-src 'self' data:; form-action 'self'; frame-ancestors 'none'; img-src 'self' data:; object-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'";
+pub const PERMISSIONS_POLICY: &str = "camera=(), microphone=(), geolocation=()";
 pub const HASHED_ASSET_CACHE: &str = "public, max-age=31536000, immutable";
 pub const SHELL_CACHE: &str = "no-cache, must-revalidate";
 const AUDIT_MAX_DETAILS_CHARS: usize = 16 * 1024;
@@ -238,11 +239,24 @@ pub async fn security_headers(request: Request, next: Next) -> Response {
     headers
         .entry(HeaderName::from_static("x-frame-options"))
         .or_insert(HeaderValue::from_static("DENY"));
+    headers
+        .entry(HeaderName::from_static("permissions-policy"))
+        .or_insert(HeaderValue::from_static(PERMISSIONS_POLICY));
     if path.starts_with("/assets/") {
         headers
             .entry(header::CACHE_CONTROL)
             .or_insert(HeaderValue::from_static(HASHED_ASSET_CACHE));
     }
+    response
+}
+
+#[cfg(feature = "ldap")]
+pub async fn normalize_permissions_policy(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    response.headers_mut().insert(
+        HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static(PERMISSIONS_POLICY),
+    );
     response
 }
 
@@ -632,6 +646,15 @@ mod tests {
             .unwrap();
         assert_eq!(login.status(), axum::http::StatusCode::OK);
         assert!(login.headers().get("x-request-id").is_some());
+        assert_eq!(
+            login
+                .headers()
+                .get("permissions-policy")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            PERMISSIONS_POLICY
+        );
         let login_csp = login
             .headers()
             .get(header::CONTENT_SECURITY_POLICY)
@@ -678,6 +701,15 @@ mod tests {
                 .to_str()
                 .unwrap(),
             "same-origin"
+        );
+        assert_eq!(
+            shell
+                .headers()
+                .get("permissions-policy")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            PERMISSIONS_POLICY
         );
         state.shutdown().await;
     }
@@ -791,6 +823,10 @@ mod tests {
             "same-origin"
         );
         assert_eq!(response.headers().get("x-frame-options").unwrap(), "DENY");
+        assert_eq!(
+            response.headers().get("permissions-policy").unwrap(),
+            PERMISSIONS_POLICY
+        );
         assert!(response.headers().get(header::CACHE_CONTROL).is_none());
 
         let response = router

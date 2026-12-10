@@ -219,10 +219,14 @@ pub fn router(state: Arc<AppState>) -> Router {
         .layer(CompressionLayer::new().compress_when(SizeAbove::new(1024)));
     #[cfg(feature = "ldap")]
     if let Some(auth) = state.ldap_auth.clone() {
-        router = router.layer(axum_middleware::from_fn_with_state(
-            auth,
-            ldapgate::middleware,
-        ));
+        router = router
+            .layer(axum_middleware::from_fn_with_state(
+                auth,
+                ldapgate::middleware,
+            ))
+            .layer(axum_middleware::from_fn(
+                middleware::normalize_permissions_policy,
+            ));
     }
     router = router.layer(axum_middleware::from_fn(middleware::request_id));
     if state.config.dev {
