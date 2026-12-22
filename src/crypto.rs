@@ -261,14 +261,23 @@ pub(crate) fn wait_for_fault_hook_signal(signal: &std::path::Path) {
     }
 }
 
+fn ensure_key_parent(parent: &Path) -> std::io::Result<()> {
+    if parent.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(parent)
+}
+
 fn read_or_create_key_file(path: &Path) -> std::io::Result<String> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-        }
+        ensure_key_parent(parent)?;
     }
     match read_key_file(path) {
         Ok(Some(key)) => return Ok(key),
@@ -498,6 +507,36 @@ mod tests {
             disable_keyring: true,
         });
         assert!(missing.encrypt_password("secret").await.is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn key_parent_permissions_are_only_set_when_created() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let existing = directory.path().join("shared");
+        std::fs::create_dir(&existing).unwrap();
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let existing_key = existing.join("master.key");
+        read_or_create_key_file(&existing_key).unwrap();
+        assert_eq!(
+            std::fs::metadata(&existing).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        let created_parent = directory.path().join("private");
+        let created_key = created_parent.join("master.key");
+        read_or_create_key_file(&created_key).unwrap();
+        assert_eq!(
+            std::fs::metadata(&created_parent)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
     }
 
     #[cfg(unix)]

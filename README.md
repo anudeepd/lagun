@@ -98,7 +98,7 @@ resolved once and never change while the process runs.
 | `LAGUN_SQLITE_BUSY_SECONDS` | `10` | SQLite lock wait |
 | `LAGUN_SQLITE_POOL_SIZE` | `8` | SQLite metadata connections |
 | `LAGUN_DISABLE_KEYRING` | unset | Skip the OS keyring and use the fallback master-key file (`LAGUN_MASTER_KEY_FILE`, default `~/.lagun/master.key`) |
-| `LAGUN_MASTER_KEY_FILE` | `~/.lagun/master.key` | Fallback master-key file when the OS keyring is unavailable or disabled; a leading `~` expands to the home directory |
+| `LAGUN_MASTER_KEY_FILE` | `~/.lagun/master.key` | Fallback master-key file when the OS keyring is unavailable or disabled. Bare `~` and `~/...` expand to the home directory; `~user/...` is not expanded |
 | `LAGUN_DB_POOL_MAX_SIZE` | `10` | MySQL connections per saved connection |
 | `LAGUN_DB_GLOBAL_CONNECTION_LIMIT` | `100` | MySQL connections leased across all sessions |
 | `LAGUN_DB_ACQUIRE_TIMEOUT_SECONDS` | `10` | Queue wait before HTTP 503 |
