@@ -227,7 +227,11 @@ impl Config {
         }
 
         let static_dir = existing_path("LAGUN_STATIC_DIR").filter(|path| path.is_dir());
-        let fallback_key_path = home_dir().join(".lagun/master.key");
+        let fallback_key_path = env_raw("LAGUN_MASTER_KEY_FILE")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .map(|value| PathBuf::from(shellexpand_home(&value)))
+            .unwrap_or_else(|| home_dir().join(".lagun/master.key"));
 
         let config = Self {
             db_path,
@@ -382,6 +386,7 @@ mod tests {
         "LAGUN_LOG_FILE",
         "LAGUN_DEV",
         "LAGUN_DISABLE_KEYRING",
+        "LAGUN_MASTER_KEY_FILE",
     ];
 
     struct EnvGuard {
@@ -577,6 +582,7 @@ mod tests {
         guard.set("LAGUN_LOG_FILE", "~/lagun.log");
         guard.set("LAGUN_DEV", "1");
         guard.set("LAGUN_DISABLE_KEYRING", "1");
+        guard.set("LAGUN_MASTER_KEY_FILE", "  ~/keys/master.key  ");
         guard.set("LAGUN_ALLOWED_DB_HOSTS", " LOCALHOST, db.internal ,,");
         guard.set("LAGUN_AUDIT_WRITE_WARNING_INTERVAL_SECONDS", "-4");
         guard.set("LAGUN_SQLITE_BUSY_SECONDS", "2.5");
@@ -603,6 +609,24 @@ mod tests {
         assert_eq!(config.log_file, Some(home.join("lagun.log")));
         assert!(config.dev);
         assert!(config.crypto.disable_keyring);
+        assert_eq!(config.key_file_display(), home.join("keys/master.key"));
+        assert_eq!(
+            config.crypto.fallback_key_path,
+            home.join("keys/master.key")
+        );
+
+        // A whitespace-only master key path falls back to the default location.
+        guard.set("LAGUN_MASTER_KEY_FILE", "   ");
+        let fallback_key = Config::from_env().unwrap();
+        assert_eq!(
+            fallback_key.key_file_display(),
+            home.join(".lagun/master.key")
+        );
+        assert_eq!(
+            fallback_key.crypto.fallback_key_path,
+            home.join(".lagun/master.key")
+        );
+
         let ldap = config.ldap.expect("ldap config");
         assert_eq!(ldap.config_path, home.join("ldapgate.yaml"));
         assert_eq!(ldap.user_header, "x-user");

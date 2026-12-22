@@ -3,7 +3,8 @@
 //! Passwords are stored as Fernet tokens (AES-128-CBC + HMAC-SHA256). The
 //! master key lives in the OS keyring under service `lagun`, account
 //! `master_key`; when the keyring is unavailable it lives in
-//! `~/.lagun/master.key` with mode 0600. Config backups derive a second key
+//! `~/.lagun/master.key` by default (overridable with
+//! `LAGUN_MASTER_KEY_FILE`) with mode 0600. Config backups derive a second key
 //! from a passphrase with PBKDF2-HMAC-SHA256 and 600,000 iterations.
 
 use std::path::Path;
