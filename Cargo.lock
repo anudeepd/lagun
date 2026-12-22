@@ -1862,6 +1862,7 @@ dependencies = [
  "fs2",
  "hex",
  "hmac",
+ "home",
  "http",
  "ipnet",
  "keyring",

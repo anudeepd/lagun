@@ -59,9 +59,8 @@ fn env_bool(name: &str) -> bool {
 }
 
 fn home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
+    home::home_dir()
+        .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
@@ -497,12 +496,14 @@ mod tests {
 
         guard.unset("HOME");
         guard.unset("USERPROFILE");
-        assert_eq!(home_dir(), PathBuf::from("."));
-        assert_eq!(PathBuf::from(shellexpand_home("~")), PathBuf::from("."));
-        assert_eq!(
-            PathBuf::from(shellexpand_home("~/x")),
-            PathBuf::from(".").join("x")
+        let os_home = home_dir();
+        assert!(
+            os_home.is_absolute(),
+            "expected OS home, got {}",
+            os_home.display()
         );
+        assert_eq!(PathBuf::from(shellexpand_home("~")), os_home);
+        assert_eq!(PathBuf::from(shellexpand_home("~/x")), os_home.join("x"));
         guard.set("HOME", &home);
 
         // Unset and all-empty lists fall back to loopback proxies.
@@ -526,6 +527,27 @@ mod tests {
         guard.set("LAGUN_TRUSTED_PROXIES", "not-an-address");
         let error = parse_trusted_proxies().unwrap_err();
         assert!(error.to_string().contains("not-an-address"));
+    }
+
+    #[test]
+    #[serial]
+    fn config_without_home_uses_the_os_home_for_its_files() {
+        let guard = EnvGuard::capture();
+        guard.clear();
+        guard.unset("HOME");
+        guard.unset("USERPROFILE");
+
+        let config = Config::from_env().unwrap();
+        assert!(
+            config.db_path.is_absolute(),
+            "database path must not depend on the working directory: {}",
+            config.db_path.display()
+        );
+        assert!(
+            config.crypto.fallback_key_path.is_absolute(),
+            "master key fallback must not depend on the working directory: {}",
+            config.crypto.fallback_key_path.display()
+        );
     }
 
     #[test]
