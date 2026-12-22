@@ -90,6 +90,27 @@ def _break_keyring(monkeypatch):
     monkeypatch.setitem(sys.modules, "keyring", fake)
 
 
+def _working_keyring(monkeypatch, stored):
+    """Install a fake OS keyring returning `stored` and count lookups."""
+    import sys
+    import types
+
+    calls = {"get": 0, "set": 0}
+    fake = types.ModuleType("keyring")
+
+    def _get(service, account):
+        calls["get"] += 1
+        return stored
+
+    def _set(service, account, password):
+        calls["set"] += 1
+
+    fake.get_password = _get
+    fake.set_password = _set
+    monkeypatch.setitem(sys.modules, "keyring", fake)
+    return calls
+
+
 def test_fallback_key_file_is_private_from_creation(monkeypatch, tmp_path):
     import stat
 
@@ -119,6 +140,77 @@ def test_existing_world_readable_key_file_is_tightened(monkeypatch, tmp_path):
 
     assert crypto._get_or_create_master_key() == b"existing-key"
     assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
+
+
+def test_master_key_file_env_override_creates_custom_file(monkeypatch, tmp_path):
+    import stat
+
+    import lagun.db.crypto as crypto
+
+    _break_keyring(monkeypatch)
+    monkeypatch.delenv("LAGUN_DISABLE_KEYRING", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    key_path = tmp_path / "keys" / "master.key"
+    monkeypatch.setenv("LAGUN_MASTER_KEY_FILE", "  ~/keys/master.key  ")
+
+    key = crypto._get_or_create_master_key()
+
+    assert key_path.read_bytes().strip() == key
+    assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(key_path.parent.stat().st_mode) == 0o700
+    assert not (tmp_path / "master.key").exists()
+
+
+def test_keyring_wins_over_master_key_file_env(monkeypatch, tmp_path):
+    import lagun.db.crypto as crypto
+
+    stored = crypto.Fernet.generate_key()
+    monkeypatch.delenv("LAGUN_DISABLE_KEYRING", raising=False)
+    calls = _working_keyring(monkeypatch, stored.decode())
+    key_path = tmp_path / "override" / "master.key"
+    monkeypatch.setenv("LAGUN_MASTER_KEY_FILE", str(key_path))
+
+    assert crypto._get_or_create_master_key() == stored
+    assert calls == {"get": 1, "set": 0}
+    assert not key_path.exists()
+
+
+def test_disable_keyring_skips_keyring_and_uses_env_path(
+    monkeypatch, tmp_path, caplog
+):
+    import logging
+    import stat
+
+    import lagun.db.crypto as crypto
+
+    stored = crypto.Fernet.generate_key()
+    calls = _working_keyring(monkeypatch, stored.decode())
+    key_path = tmp_path / "headless" / "master.key"
+    monkeypatch.setenv("LAGUN_MASTER_KEY_FILE", str(key_path))
+    monkeypatch.setenv("LAGUN_DISABLE_KEYRING", "1")
+
+    with caplog.at_level(logging.WARNING):
+        key = crypto._get_or_create_master_key()
+
+    assert calls == {"get": 0, "set": 0}
+    assert key != stored
+    assert key_path.read_bytes().strip() == key
+    assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(key_path.parent.stat().st_mode) == 0o700
+    assert "OS keyring unavailable" not in caplog.text
+
+
+def test_whitespace_master_key_file_env_uses_fallback(monkeypatch, tmp_path):
+    import lagun.db.crypto as crypto
+
+    _break_keyring(monkeypatch)
+    fallback_path = tmp_path / "fallback" / "master.key"
+    monkeypatch.setattr(crypto, "_FALLBACK_PATH", fallback_path)
+    monkeypatch.setenv("LAGUN_MASTER_KEY_FILE", "   \t ")
+
+    key = crypto._get_or_create_master_key()
+
+    assert fallback_path.read_bytes().strip() == key
 
 
 def test_decrypt_failure_is_reported_as_a_typed_error():

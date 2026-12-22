@@ -129,6 +129,7 @@ def test_crypto_uses_a_keyring_value_without_writing(monkeypatch):
     import sys
     import types
 
+    monkeypatch.delenv("LAGUN_DISABLE_KEYRING", raising=False)
     fake = types.ModuleType("keyring")
     writes = []
     fake.get_password = lambda service, account: "stored-key"
@@ -143,6 +144,7 @@ def test_crypto_creates_and_stores_a_keyring_value(monkeypatch):
     import sys
     import types
 
+    monkeypatch.delenv("LAGUN_DISABLE_KEYRING", raising=False)
     fake = types.ModuleType("keyring")
     writes = []
     fake.get_password = lambda service, account: None

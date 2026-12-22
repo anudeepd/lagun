@@ -197,8 +197,10 @@ def patch_db_path(tmp_path):
 
 
 @pytest.fixture(autouse=True)
-def patch_crypto_key_path(tmp_path):
+def patch_crypto_key_path(tmp_path, monkeypatch):
     """Redirect credential encryption fallback key to the per-test temp dir."""
+    monkeypatch.delenv("LAGUN_MASTER_KEY_FILE", raising=False)
+    monkeypatch.setenv("LAGUN_DISABLE_KEYRING", "1")
     original_path = _crypto_mod._FALLBACK_PATH
     original_fernet = _crypto_mod._fernet
     _crypto_mod._FALLBACK_PATH = tmp_path / "master.key"

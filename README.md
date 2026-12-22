@@ -76,6 +76,8 @@ server. Neither can be changed from the UI.
 | Variable | Default | Applies to | Purpose |
 | --- | --- | --- | --- |
 | `LAGUN_DB` | `~/.lagun/lagun.db` | server | Path of the local SQLite store (saved connections, settings, audit events). |
+| `LAGUN_DISABLE_KEYRING` | unset | server | Skip the OS keyring and use the master-key file fallback directly. |
+| `LAGUN_MASTER_KEY_FILE` | `~/.lagun/master.key` | server | Master-key file fallback when the OS keyring is unavailable or disabled. A leading `~` expands to the home directory. |
 | `LAGUN_SQLITE_BUSY_SECONDS` | `10` | server | How long a metadata/audit write waits for the store lock. |
 | `LAGUN_AUDIT_WRITE_WARNING_INTERVAL_SECONDS` | `60` | server | Minimum interval between warnings about failed audit writes; suppressed failures are counted in the next warning. `0` warns on every failure. |
 | `LAGUN_DB_POOL_MAX_SIZE` | `10` | server | Upstream connections per saved database. |
@@ -230,10 +232,15 @@ State and credentials:
 - `LAGUN_DB` (`~/.lagun/lagun.db` by default) holds saved connections, settings
   and audit events. Back it up together with its `-wal`/`-shm` siblings.
 - Database passwords are encrypted with a master key kept in the OS keyring, or
-  in `~/.lagun/master.key` (mode 0600) when no keyring is available — the usual
-  case for a service account. Keep the service account's `HOME` stable and
-  writable: a different or wiped `HOME` means the stored credentials can no
-  longer be decrypted, and Lagun reports that instead of guessing.
+  in `~/.lagun/master.key` (mode 0600, parent directory 0700) when no keyring is
+  available — the usual case for a service account. On headless hosts where
+  keyring access would block, set `LAGUN_DISABLE_KEYRING=1` and optionally
+  `LAGUN_MASTER_KEY_FILE=/etc/lagun/master.key` (or a secret mount) to choose a
+  stable fallback file owned by the service account with mode 0600. Keep the
+  same key when migrating from the OS keyring or another host: a different or
+  wiped key means stored credentials can no longer be decrypted, and Lagun
+  reports that instead of guessing. With the default path, keep the service
+  account's `HOME` stable and writable for the same reason.
 - Managed connection profiles from `--connections-config` are re-read at every
   startup, so edit the file and restart the service to apply changes.
 
@@ -275,7 +282,11 @@ sudo systemctl enable --now lagun
 - `EnvironmentFile=-/etc/lagun/lagun.env` (mode 0600, systemd `KEY=VALUE`
   syntax, no `export`) is the place for the secrets the service needs, for
   example `LAGUN_DBS_PASSWORD` used by `password_env` in `connections.yaml`, or
-  a `LAGUN_ALLOWED_DB_HOSTS` egress allowlist.
+  a `LAGUN_ALLOWED_DB_HOSTS` egress allowlist. On headless hosts also set
+  `LAGUN_DISABLE_KEYRING=1` and optionally
+  `LAGUN_MASTER_KEY_FILE=/etc/lagun/master.key` there; keep that key file owned
+  by `lagun` with mode 0600, and copy the existing key when migrating so saved
+  passwords keep decrypting.
 - Drop `--ldap-config`, `--admin-user` and `--connections-config` only on a
   trusted single-user machine: without `--ldap-config` there is no
   authentication at all. Do not combine that with a non-loopback `--host`.

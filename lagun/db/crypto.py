@@ -17,6 +17,19 @@ _KEY_ACCOUNT = "master_key"
 _FALLBACK_PATH = Path.home() / ".lagun" / "master.key"
 
 
+def _master_key_path() -> Path:
+    """Resolve the fallback master-key file, honouring LAGUN_MASTER_KEY_FILE."""
+    override = os.environ.get("LAGUN_MASTER_KEY_FILE", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return _FALLBACK_PATH
+
+
+def _keyring_disabled() -> bool:
+    """Match the Rust server: a set, non-empty value disables the keyring."""
+    return os.environ.get("LAGUN_DISABLE_KEYRING", "") != ""
+
+
 class CredentialDecryptError(RuntimeError):
     """Stored credentials cannot be decrypted with the current master key."""
 
@@ -32,34 +45,36 @@ def _harden_permissions(path: Path) -> None:
 
 def _get_or_create_master_key() -> bytes:
     """Retrieve the master key from the OS keyring, falling back to a private file."""
-    try:
-        import keyring
+    key_path = _master_key_path()
+    if not _keyring_disabled():
+        try:
+            import keyring
 
-        stored = keyring.get_password(_KEY_SERVICE, _KEY_ACCOUNT)
-        if stored:
-            return stored.encode()
-        key = Fernet.generate_key()
-        keyring.set_password(_KEY_SERVICE, _KEY_ACCOUNT, key.decode())
-        return key
-    except Exception as exc:
-        # Silent fallback would hide the weaker storage mode, and an operator who
-        # believes the keyring is in use would not know the file is the real key.
-        _log.warning(
-            "OS keyring unavailable (%s); using %s instead. Keep that file "
-            "private and stable — it decrypts every stored connection password.",
-            exc,
-            _FALLBACK_PATH,
-        )
+            stored = keyring.get_password(_KEY_SERVICE, _KEY_ACCOUNT)
+            if stored:
+                return stored.encode()
+            key = Fernet.generate_key()
+            keyring.set_password(_KEY_SERVICE, _KEY_ACCOUNT, key.decode())
+            return key
+        except Exception as exc:
+            # Silent fallback would hide the weaker storage mode, and an operator who
+            # believes the keyring is in use would not know the file is the real key.
+            _log.warning(
+                "OS keyring unavailable (%s); using %s instead. Keep that file "
+                "private and stable — it decrypts every stored connection password.",
+                exc,
+                key_path,
+            )
 
-    _FALLBACK_PATH.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    key_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     key = Fernet.generate_key()
     try:
         # Create the file 0600 atomically: writing first and chmod-ing afterwards
         # leaves a window where another local user can read the key.
-        fd = os.open(_FALLBACK_PATH, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        fd = os.open(key_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     except FileExistsError:
-        _harden_permissions(_FALLBACK_PATH)
-        return _FALLBACK_PATH.read_bytes().strip()
+        _harden_permissions(key_path)
+        return key_path.read_bytes().strip()
     try:
         os.write(fd, key)
     finally:
