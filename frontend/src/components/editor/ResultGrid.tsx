@@ -339,7 +339,11 @@ const ResultGrid = forwardRef<ResultGridHandle, Props>(function ResultGrid({ res
         autoIncrementColumns: (columns ?? []).filter(c => c.is_auto_increment).map(c => c.name),
       }
     },
-    scrollToTop: () => { agApiRef.current?.ensureIndexVisible(0, 'top') },
+    scrollToTop: () => {
+      const api = agApiRef.current
+      if (!api || api.getDisplayedRowCount() <= 0) return
+      api.ensureIndexVisible(0, 'top')
+    },
     stopEditing: () => { agApiRef.current?.stopEditing() },
     deselectAll: () => { agApiRef.current?.deselectAll() },
     clearSort: () => {

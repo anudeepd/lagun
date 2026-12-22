@@ -273,6 +273,7 @@ describe('ResultGrid imperative handle', () => {
         { data: undefined, isSelected: () => false },
       ],
       ensureIndexVisible: vi.fn(),
+      getDisplayedRowCount: () => 1,
       stopEditing: vi.fn(),
       deselectAll: vi.fn(),
       applyColumnState: vi.fn(),
@@ -307,6 +308,18 @@ describe('ResultGrid imperative handle', () => {
     expect(api.stopEditing).toHaveBeenCalledOnce()
     expect(api.deselectAll).toHaveBeenCalledOnce()
     expect(api.applyColumnState).toHaveBeenCalledWith({ defaultState: { sort: null } })
+  })
+
+  it('does not ask AG Grid to scroll an empty grid', () => {
+    const ref = createRef<ResultGridHandle>()
+    const api = {
+      ensureIndexVisible: vi.fn(),
+      getDisplayedRowCount: () => 0,
+    }
+    renderGrid({ ref })
+    installApi(api)
+    ref.current?.scrollToTop()
+    expect(api.ensureIndexVisible).not.toHaveBeenCalled()
   })
 
   it('reports no filter or sort and tolerates missing rows in export walkers', () => {
