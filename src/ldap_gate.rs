@@ -68,11 +68,28 @@ fn escape_html(value: &str) -> String {
     escaped
 }
 
+fn login_error_code(message: &str) -> &'static str {
+    match message {
+        "Invalid username or password." | "Invalid username or password" => "invalid",
+        "Enter a username and password." | "Username and password required." => "required",
+        "Too many attempts. Try again later."
+        | "Too many failed attempts. Please try again later." => "locked",
+        _ => "",
+    }
+}
+
+fn login_error_display(message: &str) -> &str {
+    match message {
+        "Invalid form submission" => "Your sign-in page expired. Please try again.",
+        other => other,
+    }
+}
+
 pub fn render_login_page(context: &ldapgate::LoginRender<'_>) -> String {
     let error_block = match context.error {
         Some(message) => format!(
             "{ERROR_BLOCK_PREFIX}{}{ERROR_BLOCK_SUFFIX}",
-            escape_html(message)
+            escape_html(login_error_display(message))
         ),
         None => String::new(),
     };
@@ -98,6 +115,10 @@ pub fn render_login_page(context: &ldapgate::LoginRender<'_>) -> String {
         .replace("__ERROR_BLOCK__", &error_block)
         .replace("__LOGIN_PATH__", &escape_html(context.action))
         .replace("__REDIRECT_INPUT__", &redirect_input)
+        .replace(
+            "__ERROR_CODE__",
+            login_error_code(context.error.unwrap_or("")),
+        )
         .replace("__CSRF_TOKEN__", &escape_html(context.csrf))
         .replace("__USERNAME_ATTRS__", username_attrs)
         .replace("__PASSWORD_ATTRS__", password_attrs)
@@ -241,7 +262,7 @@ mod tests {
         assert!(initial.contains("const hasError = false;"));
         assert!(initial.contains("lagun:login:username"));
         assert!(initial.contains("autofocus required"));
-        assert!(!initial.contains("name=\"redirect\""));
+        assert!(!initial.contains("<input type=\"hidden\" name=\"redirect\""));
         assert!(!initial.contains("id=\"login-error\""));
 
         let failed = render_login_page(&ldapgate::LoginRender {
@@ -259,6 +280,55 @@ mod tests {
         assert!(failed.contains("Bad &lt;creds&gt; &amp; &#39;quote&#39;"));
         assert!(failed.contains("const hasError = true;"));
         assert!(!failed.contains("autofocus required"));
+    }
+
+    #[test]
+    fn render_login_page_maps_failures_to_reloadable_query_codes() {
+        let render = |error: Option<&str>| {
+            render_login_page(&ldapgate::LoginRender {
+                app_name: "Lagun",
+                action: "/_auth/login",
+                csrf: "csrf",
+                redirect: "/",
+                error,
+                nonce: "nonce",
+            })
+        };
+        for (message, code) in [
+            ("Invalid username or password.", "invalid"),
+            ("Invalid username or password", "invalid"),
+            ("Enter a username and password.", "required"),
+            ("Username and password required.", "required"),
+            ("Too many attempts. Try again later.", "locked"),
+            (
+                "Too many failed attempts. Please try again later.",
+                "locked",
+            ),
+            ("Invalid form submission", ""),
+            ("Something else", ""),
+        ] {
+            assert!(
+                render(Some(message)).contains(&format!("const errorCode = '{code}';")),
+                "{message}"
+            );
+        }
+        assert!(render(None).contains("const errorCode = '';"));
+    }
+
+    #[test]
+    fn render_login_page_replaces_internal_csrf_error_with_retry_message() {
+        let page = render_login_page(&ldapgate::LoginRender {
+            app_name: "Lagun",
+            action: "/_auth/login",
+            csrf: "csrf",
+            redirect: "/",
+            error: Some("Invalid form submission"),
+            nonce: "nonce",
+        });
+        assert!(page.contains("Your sign-in page expired. Please try again."));
+        assert!(!page.contains("Invalid form submission"));
+        assert!(page.contains("const hasError = true;"));
+        assert!(page.contains("const errorCode = '';"));
     }
 
     fn ldap_config(path: std::path::PathBuf) -> crate::config::LdapConfig {
