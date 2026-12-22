@@ -200,6 +200,41 @@ def test_disable_keyring_skips_keyring_and_uses_env_path(
     assert "OS keyring unavailable" not in caplog.text
 
 
+def test_group_writable_key_parent_is_rejected_without_chmod(monkeypatch, tmp_path):
+    import stat
+
+    import lagun.db.crypto as crypto
+
+    unsafe_parent = tmp_path / "group-writable"
+    unsafe_parent.mkdir()
+    unsafe_parent.chmod(0o770)
+    key_path = unsafe_parent / "master.key"
+    monkeypatch.setenv("LAGUN_MASTER_KEY_FILE", str(key_path))
+
+    with pytest.raises(PermissionError):
+        crypto._get_or_create_master_key()
+
+    assert stat.S_IMODE(unsafe_parent.stat().st_mode) == 0o770
+    assert not key_path.exists()
+
+
+def test_safe_existing_parent_permissions_are_preserved(monkeypatch, tmp_path):
+    import stat
+
+    import lagun.db.crypto as crypto
+
+    safe_parent = tmp_path / "safe"
+    safe_parent.mkdir()
+    safe_parent.chmod(0o755)
+    key_path = safe_parent / "master.key"
+    monkeypatch.setenv("LAGUN_MASTER_KEY_FILE", str(key_path))
+
+    key = crypto._get_or_create_master_key()
+
+    assert key_path.read_bytes().strip() == key
+    assert stat.S_IMODE(safe_parent.stat().st_mode) == 0o755
+
+
 def test_whitespace_master_key_file_env_uses_fallback(monkeypatch, tmp_path):
     import lagun.db.crypto as crypto
 

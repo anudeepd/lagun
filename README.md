@@ -236,8 +236,10 @@ State and credentials:
   available — the usual case for a service account. On headless hosts where
   keyring access would block, set `LAGUN_DISABLE_KEYRING=1` and optionally
   `LAGUN_MASTER_KEY_FILE=/etc/lagun/master.key` (or a secret mount) to choose a
-  stable fallback file owned by the service account with mode 0600. Keep the
-  same key when migrating from the OS keyring or another host: a different or
+  stable fallback file owned by the service account with mode 0600, and keep its
+  parent directory owned by the service account or root without group or world
+  write permission. Keep the same key when migrating from the OS keyring or
+  another host: a different or
   wiped key means stored credentials can no longer be decrypted, and Lagun
   reports that instead of guessing. With the default path, keep the service
   account's `HOME` stable and writable for the same reason.

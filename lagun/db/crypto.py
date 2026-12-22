@@ -30,6 +30,20 @@ def _keyring_disabled() -> bool:
     return os.environ.get("LAGUN_DISABLE_KEYRING", "") != ""
 
 
+def _validate_key_parent(parent: Path) -> None:
+    """Reject existing parent directories that untrusted users can modify."""
+    if not hasattr(os, "geteuid"):
+        return
+    info = parent.stat()
+    if not stat.S_ISDIR(info.st_mode):
+        raise NotADirectoryError(str(parent))
+    if info.st_mode & 0o022 or info.st_uid not in (os.geteuid(), 0):
+        raise PermissionError(
+            f"master key parent directory {parent} must be owned by the service "
+            "account or root and not be group- or world-writable"
+        )
+
+
 class CredentialDecryptError(RuntimeError):
     """Stored credentials cannot be decrypted with the current master key."""
 
@@ -67,6 +81,7 @@ def _get_or_create_master_key() -> bytes:
             )
 
     key_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _validate_key_parent(key_path.parent)
     key = Fernet.generate_key()
     try:
         # Create the file 0600 atomically: writing first and chmod-ing afterwards
