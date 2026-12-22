@@ -60,6 +60,9 @@ fs2 = "0.4"
 tracing-appender = "0.2"
 open = "5"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 mysql_common = "0.37"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "multipart"] }

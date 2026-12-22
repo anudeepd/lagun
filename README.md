@@ -241,9 +241,10 @@ connections:
   file, for example
   `LAGUN_DISABLE_KEYRING=1 LAGUN_MASTER_KEY_FILE=/etc/lagun/master.key`, or
   mount the key from a secret store. Keep the file mode 0600, owned by the
-  service account, and keep it stable: it must contain the same Fernet key the
-  Python server used, or saved passwords cannot be decrypted and must be
-  re-entered.
+  service account, and keep its parent directory owned by the service account or
+  root without group or world write permission. Keep the key stable: it must
+  contain the same Fernet key the Python server used, or saved passwords cannot
+  be decrypted and must be re-entered.
 - In-process LDAPGate is compiled into release builds and wheels. Set
   `LAGUN_LDAP_PROXY_MODE=1` to
   keep the standalone proxy mode above.

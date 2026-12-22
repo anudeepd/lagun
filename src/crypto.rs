@@ -261,6 +261,26 @@ pub(crate) fn wait_for_fault_hook_signal(signal: &std::path::Path) {
     }
 }
 
+#[cfg(unix)]
+fn validate_key_parent(parent: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let metadata = std::fs::metadata(parent)?;
+    let mode = metadata.permissions().mode();
+    let owner = metadata.uid();
+    let effective_uid = unsafe { libc::geteuid() };
+    if mode & 0o022 != 0 || (owner != effective_uid && owner != 0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "master key parent directory {} must be owned by the service user or root and not be group- or world-writable",
+                parent.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn ensure_key_parent(parent: &Path) -> std::io::Result<()> {
     if parent.as_os_str().is_empty() {
         return Ok(());
@@ -272,7 +292,10 @@ fn ensure_key_parent(parent: &Path) -> std::io::Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    builder.create(parent)
+    builder.create(parent)?;
+    #[cfg(unix)]
+    validate_key_parent(parent)?;
+    Ok(())
 }
 
 fn read_or_create_key_file(path: &Path) -> std::io::Result<String> {
@@ -537,6 +560,30 @@ mod tests {
                 & 0o777,
             0o700
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn group_writable_key_parent_is_rejected_without_chmod() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let unsafe_parent = directory.path().join("group-writable");
+        std::fs::create_dir(&unsafe_parent).unwrap();
+        std::fs::set_permissions(&unsafe_parent, std::fs::Permissions::from_mode(0o770)).unwrap();
+
+        let key_path = unsafe_parent.join("master.key");
+        let error = read_or_create_key_file(&key_path).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            std::fs::metadata(&unsafe_parent)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o770
+        );
+        assert!(!key_path.exists());
     }
 
     #[cfg(unix)]
