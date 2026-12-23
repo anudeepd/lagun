@@ -9,6 +9,7 @@ from lagun.db.crypto import (
     derive_key_from_passphrase,
     encrypt_with_passphrase,
     decrypt_with_passphrase,
+    ensure_private_dir,
 )
 
 
@@ -117,7 +118,7 @@ def test_fallback_key_file_is_private_from_creation(monkeypatch, tmp_path):
     import lagun.db.crypto as crypto
 
     _break_keyring(monkeypatch)
-    key_path = tmp_path / "nested" / "master.key"
+    key_path = tmp_path / "nested" / "deeper" / "master.key"
     monkeypatch.setattr(crypto, "_FALLBACK_PATH", key_path)
 
     key = crypto._get_or_create_master_key()
@@ -125,6 +126,8 @@ def test_fallback_key_file_is_private_from_creation(monkeypatch, tmp_path):
     assert key_path.read_bytes().strip() == key
     assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
     assert stat.S_IMODE(key_path.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(key_path.parent.parent.stat().st_mode) == 0o700
+    assert [path.name for path in key_path.parent.iterdir()] == ["master.key"]
 
 
 def test_existing_world_readable_key_file_is_tightened(monkeypatch, tmp_path):
@@ -216,6 +219,208 @@ def test_group_writable_key_parent_is_rejected_without_chmod(monkeypatch, tmp_pa
 
     assert stat.S_IMODE(unsafe_parent.stat().st_mode) == 0o770
     assert not key_path.exists()
+
+
+def test_existing_private_key_file_is_reused(monkeypatch, tmp_path):
+    import stat
+
+    import lagun.db.crypto as crypto
+
+    _break_keyring(monkeypatch)
+    key_path = tmp_path / "master.key"
+    key_path.write_bytes(b"existing-key")
+    key_path.chmod(0o600)
+    monkeypatch.setattr(crypto, "_FALLBACK_PATH", key_path)
+
+    assert crypto._get_or_create_master_key() == b"existing-key"
+    assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
+
+
+def test_group_writable_key_file_is_rejected(monkeypatch, tmp_path):
+    import stat
+
+    import lagun.db.crypto as crypto
+
+    _break_keyring(monkeypatch)
+    key_path = tmp_path / "master.key"
+    key_path.write_bytes(b"existing-key")
+    key_path.chmod(0o660)
+    monkeypatch.setattr(crypto, "_FALLBACK_PATH", key_path)
+
+    with pytest.raises(PermissionError):
+        crypto._get_or_create_master_key()
+
+    assert key_path.read_bytes() == b"existing-key"
+    assert stat.S_IMODE(key_path.stat().st_mode) == 0o660
+
+
+def test_failed_key_file_chmod_logs_and_still_loads(monkeypatch, tmp_path, caplog):
+    import logging
+    import stat
+
+    import lagun.db.crypto as crypto
+
+    _break_keyring(monkeypatch)
+    key_path = tmp_path / "master.key"
+    key_path.write_bytes(b"existing-key")
+    key_path.chmod(0o644)
+    monkeypatch.setattr(crypto, "_FALLBACK_PATH", key_path)
+
+    def deny_chmod(_fd, _mode):
+        raise PermissionError("read-only file")
+
+    monkeypatch.setattr(crypto.os, "fchmod", deny_chmod)
+
+    with caplog.at_level(logging.WARNING, logger="lagun.db.crypto"):
+        assert crypto._get_or_create_master_key() == b"existing-key"
+
+    assert "could not tighten permissions on master key file" in caplog.text
+    assert stat.S_IMODE(key_path.stat().st_mode) == 0o644
+
+
+def test_master_key_symlink_is_read(monkeypatch, tmp_path):
+    import lagun.db.crypto as crypto
+
+    _break_keyring(monkeypatch)
+    real_key = tmp_path / "real.key"
+    real_key.write_bytes(b"existing-key")
+    real_key.chmod(0o600)
+    mount = tmp_path / "mount"
+    mount.mkdir()
+    link = mount / "master.key"
+    link.symlink_to(real_key)
+    monkeypatch.setattr(crypto, "_FALLBACK_PATH", link)
+
+    assert crypto._get_or_create_master_key() == b"existing-key"
+
+
+def test_create_race_reads_the_winner_key(monkeypatch, tmp_path):
+    import lagun.db.crypto as crypto
+
+    _break_keyring(monkeypatch)
+    key_path = tmp_path / "master.key"
+    winner = crypto.Fernet.generate_key()
+    key_path.write_bytes(winner)
+    key_path.chmod(0o600)
+    monkeypatch.setattr(crypto, "_FALLBACK_PATH", key_path)
+    original_read = crypto._read_key_file
+    reads = 0
+
+    def flaky_read(parent_fd, key_name, path):
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            raise FileNotFoundError(path)
+        return original_read(parent_fd, key_name, path)
+
+    monkeypatch.setattr(crypto, "_read_key_file", flaky_read)
+
+    assert crypto._get_or_create_master_key() == winner.strip()
+    assert reads == 2
+    assert list(tmp_path.glob(".master.key.*.tmp")) == []
+
+
+def test_key_creation_stays_anchored_to_validated_parent(monkeypatch, tmp_path):
+    import lagun.db.crypto as crypto
+
+    _break_keyring(monkeypatch)
+    keys = tmp_path / "keys"
+    keys.mkdir()
+    keys.chmod(0o700)
+    key_path = keys / "master.key"
+    monkeypatch.setenv("LAGUN_MASTER_KEY_FILE", str(key_path))
+    original_validate = crypto._validate_key_parent
+
+    def swap_after_validate(info, parent):
+        original_validate(info, parent)
+        parent.rename(parent.with_name("validated-keys"))
+        parent.mkdir(mode=0o700)
+
+    monkeypatch.setattr(crypto, "_validate_key_parent", swap_after_validate)
+
+    key = crypto._get_or_create_master_key()
+
+    assert not key_path.exists()
+    assert (tmp_path / "validated-keys" / "master.key").read_bytes().strip() == key
+
+
+def test_key_read_stays_anchored_to_validated_parent(monkeypatch, tmp_path):
+    import lagun.db.crypto as crypto
+
+    _break_keyring(monkeypatch)
+    keys = tmp_path / "keys"
+    keys.mkdir()
+    keys.chmod(0o700)
+    key_path = keys / "master.key"
+    key_path.write_bytes(b"trusted-key")
+    key_path.chmod(0o600)
+    monkeypatch.setenv("LAGUN_MASTER_KEY_FILE", str(key_path))
+    original_validate = crypto._validate_key_parent
+
+    def swap_after_validate(info, parent):
+        original_validate(info, parent)
+        parent.rename(parent.with_name("validated-keys"))
+        parent.mkdir(mode=0o700)
+        (parent / "master.key").write_bytes(b"replacement-key")
+
+    monkeypatch.setattr(crypto, "_validate_key_parent", swap_after_validate)
+
+    assert crypto._get_or_create_master_key() == b"trusted-key"
+
+
+def test_key_parent_creation_race_recovers(monkeypatch, tmp_path):
+    import os
+
+    import lagun.db.crypto as crypto
+
+    _break_keyring(monkeypatch)
+    key_path = tmp_path / "racy" / "master.key"
+    monkeypatch.setattr(crypto, "_FALLBACK_PATH", key_path)
+    real_mkdir = os.mkdir
+    calls = 0
+
+    def racing_mkdir(name, mode=0o777, *, dir_fd=None):
+        nonlocal calls
+        calls += 1
+        real_mkdir(name, mode, dir_fd=dir_fd)
+        raise FileExistsError(name)
+
+    monkeypatch.setattr(crypto.os, "mkdir", racing_mkdir)
+
+    key = crypto._get_or_create_master_key()
+
+    assert key_path.read_bytes().strip() == key
+    assert calls == 1
+
+
+def test_default_group_writable_parent_is_tightened(monkeypatch, tmp_path):
+    import stat
+
+    import lagun.db.crypto as crypto
+
+    _break_keyring(monkeypatch)
+    key_path = tmp_path / ".lagun" / "master.key"
+    key_path.parent.mkdir()
+    key_path.parent.chmod(0o775)
+    monkeypatch.setattr(crypto, "_FALLBACK_PATH", key_path)
+
+    key = crypto._get_or_create_master_key()
+
+    assert key_path.read_bytes().strip() == key
+    assert stat.S_IMODE(key_path.parent.stat().st_mode) == 0o700
+
+
+def test_ensure_private_dir_creates_ancestors_and_preserves_existing(tmp_path):
+    import stat
+
+    target = tmp_path / "first" / "second"
+    ensure_private_dir(target)
+    assert stat.S_IMODE(target.stat().st_mode) == 0o700
+    assert stat.S_IMODE(target.parent.stat().st_mode) == 0o700
+
+    target.chmod(0o755)
+    ensure_private_dir(target)
+    assert stat.S_IMODE(target.stat().st_mode) == 0o755
 
 
 def test_safe_existing_parent_permissions_are_preserved(monkeypatch, tmp_path):

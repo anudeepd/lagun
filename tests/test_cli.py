@@ -4,6 +4,7 @@ import asyncio
 import importlib.metadata
 import logging
 import os
+import stat
 import threading
 import time
 import webbrowser
@@ -180,6 +181,7 @@ def test_serve_exposes_the_ldap_flags_through_the_environment(monkeypatch, tmp_p
     assert os.environ["LAGUN_CONNECTIONS_CONFIG"] == str(connections)
     assert os.environ["LAGUN_LOG_FILE"] == str(log_file)
     assert log_file.exists()
+    assert stat.S_IMODE(log_file.parent.stat().st_mode) == 0o700
     assert f"LDAP authentication enabled ({ldap_config})" in result.output
     assert "Admin console enabled for 2 LDAP user(s)" in result.output
 

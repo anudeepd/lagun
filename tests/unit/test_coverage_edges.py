@@ -156,19 +156,3 @@ def test_crypto_creates_and_stores_a_keyring_value(monkeypatch):
     assert writes == [key.decode()]
 
 
-def test_crypto_harden_permissions_ignores_stat_errors():
-    class BrokenPath:
-        def stat(self):
-            raise OSError("gone")
-
-    crypto._harden_permissions(BrokenPath())
-
-
-def test_crypto_leaves_an_already_private_key_file_untouched(tmp_path):
-    key = tmp_path / "master.key"
-    key.write_bytes(b"secret")
-    key.chmod(0o600)
-
-    crypto._harden_permissions(key)
-
-    assert key.stat().st_mode & 0o777 == 0o600

@@ -9,6 +9,8 @@ from urllib.parse import urlunsplit
 import click
 import uvicorn
 
+from lagun.db.crypto import ensure_private_dir
+
 
 @click.group()
 @click.version_option(package_name="lagun")
@@ -28,7 +30,7 @@ def _configure_logging(log_file: Path | None) -> None:
         stream.setFormatter(formatter)
         root.addHandler(stream)
     if log_file:
-        log_file.parent.mkdir(parents=True, exist_ok=True)
+        ensure_private_dir(log_file.parent)
         file_handler = logging.FileHandler(log_file, encoding="utf-8")
         file_handler.setFormatter(formatter)
         root.addHandler(file_handler)

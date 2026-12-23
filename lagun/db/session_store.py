@@ -14,7 +14,7 @@ from typing import Optional
 
 import aiosqlite
 
-from lagun.db.crypto import encrypt_password, decrypt_password
+from lagun.db.crypto import decrypt_password, encrypt_password, ensure_private_dir
 from lagun.models.session import SessionCreate, SessionRead, SessionUpdate
 
 _log = logging.getLogger(__name__)
@@ -216,9 +216,8 @@ async def _migrate(db: aiosqlite.Connection) -> int:
 
 async def init_db():
     # The store holds encrypted passwords and audit details, so keep the
-    # directory private. mode applies only when the directory is created;
-    # an existing one is left as the operator set it.
-    _db_path().parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # directory private. Existing directories are left as the operator set them.
+    ensure_private_dir(_db_path().parent)
     async with _connect() as db:
         await db.execute("PRAGMA journal_mode=WAL")
         await db.execute("PRAGMA synchronous=NORMAL")

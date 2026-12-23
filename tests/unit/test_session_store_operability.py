@@ -2,6 +2,7 @@
 write visibility and the audit keyset cursor (OPS-05, OPS-12, API-4)."""
 
 import logging
+import stat
 
 import pytest
 
@@ -67,14 +68,16 @@ async def test_lagun_db_set_after_import_is_honoured(
     # _DB_PATH pinned to None is the "nothing resolved yet" state this process
     # starts in; the environment must be consulted at call time, not at import.
     monkeypatch.setattr(session_store, "_DB_PATH", None)
-    first = tmp_path / "first" / "lagun.db"
+    first = tmp_path / "first" / "state" / "lagun.db"
     monkeypatch.setenv("LAGUN_DB", str(first))
 
     await session_store.init_db()
     assert first.is_file()
+    assert stat.S_IMODE(first.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(first.parent.parent.stat().st_mode) == 0o700
 
     # Not frozen at first use either: a later LAGUN_DB change is picked up.
-    second = tmp_path / "second" / "lagun.db"
+    second = tmp_path / "second" / "state" / "lagun.db"
     monkeypatch.setenv("LAGUN_DB", str(second))
     await session_store.init_db()
     assert second.is_file()

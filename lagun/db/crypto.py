@@ -3,6 +3,7 @@
 import base64
 import logging
 import os
+import secrets
 import stat
 from pathlib import Path
 
@@ -30,13 +31,22 @@ def _keyring_disabled() -> bool:
     return os.environ.get("LAGUN_DISABLE_KEYRING", "") != ""
 
 
-def _validate_key_parent(parent: Path) -> None:
+def ensure_private_dir(path: Path) -> None:
+    """Create missing directories with mode 0700, including ancestors."""
+    missing: list[Path] = []
+    current = path
+    while not current.exists():
+        missing.append(current)
+        current = current.parent
+    for directory in reversed(missing):
+        directory.mkdir(mode=0o700, exist_ok=True)
+
+
+_DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+
+
+def _validate_key_parent(info: os.stat_result, parent: Path) -> None:
     """Reject existing parent directories that untrusted users can modify."""
-    if not hasattr(os, "geteuid"):
-        return
-    info = parent.stat()
-    if not stat.S_ISDIR(info.st_mode):
-        raise NotADirectoryError(str(parent))
     if info.st_mode & 0o022 or info.st_uid not in (os.geteuid(), 0):
         raise PermissionError(
             f"master key parent directory {parent} must be owned by the service "
@@ -44,17 +54,90 @@ def _validate_key_parent(parent: Path) -> None:
         )
 
 
+def _open_key_parent(key_path: Path, *, tighten_private: bool) -> tuple[int, str]:
+    """Open the key parent directory and keep later file access anchored to it."""
+    absolute_path = Path(os.path.abspath(key_path))
+    parent = absolute_path.parent
+    dir_fd = os.open("/", _DIR_FLAGS)
+    try:
+        for component in parent.parts[1:]:
+            try:
+                next_fd = os.open(component, _DIR_FLAGS, dir_fd=dir_fd)
+            except FileNotFoundError:
+                try:
+                    os.mkdir(component, 0o700, dir_fd=dir_fd)
+                except FileExistsError:
+                    pass
+                next_fd = os.open(component, _DIR_FLAGS, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = next_fd
+        info = os.fstat(dir_fd)
+        if tighten_private and info.st_uid == os.geteuid() and info.st_mode & 0o022:
+            os.fchmod(dir_fd, 0o700)
+            info = os.fstat(dir_fd)
+        _validate_key_parent(info, parent)
+        return dir_fd, absolute_path.name
+    except BaseException:
+        os.close(dir_fd)
+        raise
+
+
+def _read_key_file(parent_fd: int, key_name: str, key_path: Path) -> bytes:
+    """Read an existing key file through the validated parent descriptor."""
+    fd = os.open(key_name, os.O_RDONLY, dir_fd=parent_fd)
+    try:
+        mode = stat.S_IMODE(os.fstat(fd).st_mode)
+        if mode & 0o022:
+            raise PermissionError(
+                f"master key file {key_path} must not be group- or world-writable"
+            )
+        if mode & 0o077:
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError as exc:
+                _log.warning(
+                    "could not tighten permissions on master key file %s: %s",
+                    key_path,
+                    exc,
+                )
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            return handle.read().strip()
+    finally:
+        if fd != -1:
+            os.close(fd)
+
+
+def _create_key_file(parent_fd: int, key_name: str, key: bytes) -> None:
+    """Publish a complete key file atomically from a same-directory temporary file."""
+    temp_name = f".{key_name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+    fd = os.open(
+        temp_name,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+        0o600,
+        dir_fd=parent_fd,
+    )
+    try:
+        try:
+            remaining = key
+            while remaining:
+                written = os.write(fd, remaining)
+                remaining = remaining[written:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.link(
+            temp_name,
+            key_name,
+            src_dir_fd=parent_fd,
+            dst_dir_fd=parent_fd,
+        )
+    finally:
+        os.unlink(temp_name, dir_fd=parent_fd)
+
+
 class CredentialDecryptError(RuntimeError):
     """Stored credentials cannot be decrypted with the current master key."""
-
-
-def _harden_permissions(path: Path) -> None:
-    """Best-effort 0600 on an existing key file."""
-    try:
-        if stat.S_IMODE(path.stat().st_mode) & 0o077:
-            path.chmod(0o600)
-    except OSError:
-        pass
 
 
 def _get_or_create_master_key() -> bytes:
@@ -80,21 +163,21 @@ def _get_or_create_master_key() -> bytes:
                 key_path,
             )
 
-    key_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    _validate_key_parent(key_path.parent)
-    key = Fernet.generate_key()
+    parent_fd, key_name = _open_key_parent(
+        key_path, tighten_private=key_path == _FALLBACK_PATH
+    )
     try:
-        # Create the file 0600 atomically: writing first and chmod-ing afterwards
-        # leaves a window where another local user can read the key.
-        fd = os.open(key_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except FileExistsError:
-        _harden_permissions(key_path)
-        return key_path.read_bytes().strip()
-    try:
-        os.write(fd, key)
+        try:
+            return _read_key_file(parent_fd, key_name, key_path)
+        except FileNotFoundError:
+            key = Fernet.generate_key()
+            try:
+                _create_key_file(parent_fd, key_name, key)
+            except FileExistsError:
+                return _read_key_file(parent_fd, key_name, key_path)
+            return key
     finally:
-        os.close(fd)
-    return key
+        os.close(parent_fd)
 
 
 _fernet: Fernet | None = None
