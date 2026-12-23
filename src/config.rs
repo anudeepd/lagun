@@ -141,7 +141,7 @@ fn shellexpand_home(value: &str) -> PathBuf {
         .strip_prefix("~/")
         .or_else(|| value.strip_prefix("~\\"))
     {
-        return home_dir().join(rest);
+        return home_dir().join(rest.trim_start_matches(std::path::is_separator));
     }
     PathBuf::from(value)
 }
@@ -506,6 +506,15 @@ mod tests {
         assert_eq!(
             shellexpand_home("~/nested/file"),
             PathBuf::from(&home).join("nested").join("file")
+        );
+        assert_eq!(
+            shellexpand_home("~//nested/file"),
+            PathBuf::from(&home).join("nested").join("file")
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            shellexpand_home("~/\\data.db"),
+            PathBuf::from(format!("{home}/\\data.db"))
         );
         assert_eq!(shellexpand_home("~user/file"), PathBuf::from("~user/file"));
         assert_eq!(shellexpand_home("/absolute"), PathBuf::from("/absolute"));

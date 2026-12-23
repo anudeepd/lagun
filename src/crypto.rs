@@ -282,9 +282,11 @@ fn validate_key_parent(parent: &Path) -> std::io::Result<()> {
 }
 
 fn ensure_key_parent(parent: &Path) -> std::io::Result<()> {
-    if parent.as_os_str().is_empty() {
-        return Ok(());
-    }
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -559,6 +561,42 @@ mod tests {
                 .mode()
                 & 0o777,
             0o700
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn relative_key_filename_validates_current_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::PathBuf;
+
+        struct CwdGuard(PathBuf);
+        impl Drop for CwdGuard {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let _cwd_guard = CwdGuard(std::env::current_dir().unwrap());
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o770)).unwrap();
+        std::env::set_current_dir(directory.path()).unwrap();
+
+        let error = read_or_create_key_file(Path::new("master.key")).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(!directory.path().join("master.key").exists());
+
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let key = read_or_create_key_file(Path::new("master.key")).unwrap();
+        assert_eq!(key.len(), 44);
+        assert_eq!(
+            std::fs::metadata(directory.path().join("master.key"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
         );
     }
 
