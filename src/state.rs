@@ -449,6 +449,7 @@ mod scope_tests {
         let directory = tempfile::tempdir().unwrap();
         let mut guard = EnvGuard::new();
         guard.set("HOME", directory.path());
+        guard.set("USERPROFILE", directory.path());
         guard.set("LAGUN_DB", directory.path().join("lagun.db"));
         guard.set("LAGUN_DISABLE_KEYRING", "1");
         guard.unset("LAGUN_CONNECTIONS_CONFIG");
