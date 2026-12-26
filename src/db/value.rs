@@ -113,13 +113,18 @@ fn bytes_to_json(bytes: &[u8], column: &Column) -> Json {
         MYSQL_TYPE_DECIMAL | MYSQL_TYPE_NEWDECIMAL => {
             Json::String(String::from_utf8_lossy(bytes).into_owned())
         }
-        MYSQL_TYPE_TINY_BLOB | MYSQL_TYPE_MEDIUM_BLOB | MYSQL_TYPE_LONG_BLOB | MYSQL_TYPE_BLOB
-            if is_binary =>
-        {
-            hex_json(bytes)
-        }
-        MYSQL_TYPE_STRING | MYSQL_TYPE_VAR_STRING | MYSQL_TYPE_VARCHAR if is_binary => {
-            hex_json(bytes)
+        MYSQL_TYPE_TINY_BLOB
+        | MYSQL_TYPE_MEDIUM_BLOB
+        | MYSQL_TYPE_LONG_BLOB
+        | MYSQL_TYPE_BLOB
+        | MYSQL_TYPE_STRING
+        | MYSQL_TYPE_VAR_STRING
+        | MYSQL_TYPE_VARCHAR => {
+            if is_binary {
+                hex_json(bytes)
+            } else {
+                Json::String(String::from_utf8_lossy(bytes).into_owned())
+            }
         }
         _ => {
             let _ = unsigned;
@@ -202,12 +207,14 @@ pub fn value_to_sql_literal(value: &Value, column: &Column) -> String {
             | MYSQL_TYPE_MEDIUM_BLOB
             | MYSQL_TYPE_LONG_BLOB
             | MYSQL_TYPE_BLOB
-                if is_binary =>
-            {
-                hex_literal(bytes)
-            }
-            MYSQL_TYPE_STRING | MYSQL_TYPE_VAR_STRING | MYSQL_TYPE_VARCHAR if is_binary => {
-                hex_literal(bytes)
+            | MYSQL_TYPE_STRING
+            | MYSQL_TYPE_VAR_STRING
+            | MYSQL_TYPE_VARCHAR => {
+                if is_binary {
+                    hex_literal(bytes)
+                } else {
+                    quote_text(&String::from_utf8_lossy(bytes))
+                }
             }
             _ => quote_text(&String::from_utf8_lossy(bytes)),
         },
