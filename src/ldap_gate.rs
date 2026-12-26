@@ -94,11 +94,11 @@ pub fn render_login_page(context: &ldapgate::LoginRender<'_>) -> String {
         (" autofocus", "", "false")
     };
     LOGIN_TEMPLATE
+        .replace("__LOGIN_SCRIPT__", &ldapgate::login_script(context.nonce))
         .replace("__CSRF_NONCE__", &escape_html(context.nonce))
         .replace("__ERROR_BLOCK__", &error_block)
         .replace("__LOGIN_PATH__", &escape_html(context.action))
         .replace("__REDIRECT_INPUT__", &redirect_input)
-        .replace("__LOGIN_SCRIPT__", &ldapgate::login_script(context.nonce))
         .replace("__CSRF_TOKEN__", &escape_html(context.csrf))
         .replace("__USERNAME_ATTRS__", username_attrs)
         .replace("__PASSWORD_ATTRS__", password_attrs)
@@ -277,6 +277,20 @@ mod tests {
         assert!(page.contains("const csrfRefreshTimeoutMs = 5000;"));
         assert!(!page.contains("__LOGIN_SCRIPT__"));
         assert!(!page.contains("history.replaceState"));
+    }
+
+    #[test]
+    fn render_login_page_does_not_expand_redirect_placeholders() {
+        let page = render_login_page(&ldapgate::LoginRender {
+            app_name: "Lagun",
+            action: "/_auth/login",
+            csrf: "csrf",
+            redirect: "/?tab=__LOGIN_SCRIPT__",
+            error: None,
+            nonce: "nonce",
+        });
+        assert!(page.contains(r#"name="redirect" value="/?tab=__LOGIN_SCRIPT__""#));
+        assert!(!page.contains(r#"name="redirect" value="/?tab=<script"#));
     }
 
     fn ldap_config(path: std::path::PathBuf) -> crate::config::LdapConfig {
