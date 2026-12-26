@@ -452,6 +452,7 @@ mod scope_tests {
         guard.set("USERPROFILE", directory.path());
         guard.set("LAGUN_DB", directory.path().join("lagun.db"));
         guard.set("LAGUN_DISABLE_KEYRING", "1");
+        guard.unset("LAGUN_CONNECTIONS_CONFIG");
         guard.unset("LAGUN_LDAP_CONFIG");
         guard.unset("LAGUN_LDAP_PROXY_MODE");
         let config = Config::from_env().unwrap();
