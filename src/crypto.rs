@@ -262,6 +262,11 @@ pub(crate) fn wait_for_fault_hook_signal(signal: &std::path::Path) {
 }
 
 #[cfg(unix)]
+fn key_parent_metadata_is_allowed(mode: u32, owner: u32, effective_uid: u32) -> bool {
+    mode & 0o022 == 0 && (owner == effective_uid || owner == 0)
+}
+
+#[cfg(unix)]
 fn validate_key_parent(parent: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
@@ -269,7 +274,7 @@ fn validate_key_parent(parent: &Path) -> std::io::Result<()> {
     let mode = metadata.permissions().mode();
     let owner = metadata.uid();
     let effective_uid = unsafe { libc::geteuid() };
-    if mode & 0o022 != 0 || (owner != effective_uid && owner != 0) {
+    if !key_parent_metadata_is_allowed(mode, owner, effective_uid) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             format!(
@@ -622,6 +627,24 @@ mod tests {
             0o770
         );
         assert!(!key_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn key_parent_metadata_permissions_and_owners_are_checked() {
+        let effective_uid = 1000;
+        assert!(key_parent_metadata_is_allowed(
+            0o700,
+            effective_uid,
+            effective_uid
+        ));
+        assert!(key_parent_metadata_is_allowed(0o755, 0, effective_uid));
+        assert!(!key_parent_metadata_is_allowed(
+            0o770,
+            effective_uid,
+            effective_uid
+        ));
+        assert!(!key_parent_metadata_is_allowed(0o700, 1001, effective_uid));
     }
 
     #[cfg(unix)]
