@@ -1867,6 +1867,7 @@ dependencies = [
  "ipnet",
  "keyring",
  "ldapgate",
+ "libc",
  "mimalloc",
  "mysql_async",
  "mysql_common",

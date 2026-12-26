@@ -97,7 +97,8 @@ resolved once and never change while the process runs.
 | `LAGUN_DB` | `~/.lagun/lagun.db` | SQLite metadata store |
 | `LAGUN_SQLITE_BUSY_SECONDS` | `10` | SQLite lock wait |
 | `LAGUN_SQLITE_POOL_SIZE` | `8` | SQLite metadata connections |
-| `LAGUN_DISABLE_KEYRING` | unset | Skip the OS keyring and use `~/.lagun/master.key` |
+| `LAGUN_DISABLE_KEYRING` | unset | Skip the OS keyring and use the fallback master-key file (`LAGUN_MASTER_KEY_FILE`, default `~/.lagun/master.key`) |
+| `LAGUN_MASTER_KEY_FILE` | `~/.lagun/master.key` | Fallback master-key file when the OS keyring is unavailable or disabled. Bare `~` and `~/...` expand to the home directory; `~user/...` is not expanded |
 | `LAGUN_DB_POOL_MAX_SIZE` | `10` | MySQL connections per saved connection |
 | `LAGUN_DB_GLOBAL_CONNECTION_LIMIT` | `100` | MySQL connections leased across all sessions |
 | `LAGUN_DB_ACQUIRE_TIMEOUT_SECONDS` | `10` | Queue wait before HTTP 503 |
@@ -235,8 +236,15 @@ connections:
 - Saved passwords are Fernet tokens. The Rust server reads the same master key
   from the OS keyring (`lagun` / `master_key`) or from `~/.lagun/master.key`.
   If the keyring is unavailable, the fallback file is used.
-- Set `LAGUN_DISABLE_KEYRING=1` on headless hosts where keyring access would
-  block, and keep the key file stable.
+- On headless hosts where keyring access would block, set
+  `LAGUN_DISABLE_KEYRING=1` and point `LAGUN_MASTER_KEY_FILE` at a persistent
+  file, for example
+  `LAGUN_DISABLE_KEYRING=1 LAGUN_MASTER_KEY_FILE=/etc/lagun/master.key`, or
+  mount the key from a secret store. Keep the file mode 0600, owned by the
+  service account, and keep its parent directory owned by the service account or
+  root without group or world write permission. Keep the key stable: it must
+  contain the same Fernet key the Python server used, or saved passwords cannot
+  be decrypted and must be re-entered.
 - In-process LDAPGate is compiled into release builds and wheels. Set
   `LAGUN_LDAP_PROXY_MODE=1` to
   keep the standalone proxy mode above.

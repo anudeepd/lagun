@@ -3,7 +3,8 @@
 //! Passwords are stored as Fernet tokens (AES-128-CBC + HMAC-SHA256). The
 //! master key lives in the OS keyring under service `lagun`, account
 //! `master_key`; when the keyring is unavailable it lives in
-//! `~/.lagun/master.key` with mode 0600. Config backups derive a second key
+//! `~/.lagun/master.key` by default (overridable with
+//! `LAGUN_MASTER_KEY_FILE`) with mode 0600. Config backups derive a second key
 //! from a passphrase with PBKDF2-HMAC-SHA256 and 600,000 iterations.
 
 use std::path::Path;
@@ -260,14 +261,53 @@ pub(crate) fn wait_for_fault_hook_signal(signal: &std::path::Path) {
     }
 }
 
+#[cfg(unix)]
+fn key_parent_metadata_is_allowed(mode: u32, owner: u32, effective_uid: u32) -> bool {
+    mode & 0o022 == 0 && (owner == effective_uid || owner == 0)
+}
+
+#[cfg(unix)]
+fn validate_key_parent(parent: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let metadata = std::fs::metadata(parent)?;
+    let mode = metadata.permissions().mode();
+    let owner = metadata.uid();
+    let effective_uid = unsafe { libc::geteuid() };
+    if !key_parent_metadata_is_allowed(mode, owner, effective_uid) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "master key parent directory {} must be owned by the service user or root and not be group- or world-writable",
+                parent.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_key_parent(parent: &Path) -> std::io::Result<()> {
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(parent)?;
+    #[cfg(unix)]
+    validate_key_parent(parent)?;
+    Ok(())
+}
+
 fn read_or_create_key_file(path: &Path) -> std::io::Result<String> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-        }
+        ensure_key_parent(parent)?;
     }
     match read_key_file(path) {
         Ok(Some(key)) => return Ok(key),
@@ -497,6 +537,114 @@ mod tests {
             disable_keyring: true,
         });
         assert!(missing.encrypt_password("secret").await.is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn key_parent_permissions_are_only_set_when_created() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let existing = directory.path().join("shared");
+        std::fs::create_dir(&existing).unwrap();
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let existing_key = existing.join("master.key");
+        read_or_create_key_file(&existing_key).unwrap();
+        assert_eq!(
+            std::fs::metadata(&existing).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        let created_parent = directory.path().join("private");
+        let created_key = created_parent.join("master.key");
+        read_or_create_key_file(&created_key).unwrap();
+        assert_eq!(
+            std::fs::metadata(&created_parent)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn relative_key_filename_validates_current_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::PathBuf;
+
+        struct CwdGuard(PathBuf);
+        impl Drop for CwdGuard {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let _cwd_guard = CwdGuard(std::env::current_dir().unwrap());
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o770)).unwrap();
+        std::env::set_current_dir(directory.path()).unwrap();
+
+        let error = read_or_create_key_file(Path::new("master.key")).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(!directory.path().join("master.key").exists());
+
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let key = read_or_create_key_file(Path::new("master.key")).unwrap();
+        assert_eq!(key.len(), 44);
+        assert_eq!(
+            std::fs::metadata(directory.path().join("master.key"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn group_writable_key_parent_is_rejected_without_chmod() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let unsafe_parent = directory.path().join("group-writable");
+        std::fs::create_dir(&unsafe_parent).unwrap();
+        std::fs::set_permissions(&unsafe_parent, std::fs::Permissions::from_mode(0o770)).unwrap();
+
+        let key_path = unsafe_parent.join("master.key");
+        let error = read_or_create_key_file(&key_path).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            std::fs::metadata(&unsafe_parent)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o770
+        );
+        assert!(!key_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn key_parent_metadata_permissions_and_owners_are_checked() {
+        let effective_uid = 1000;
+        assert!(key_parent_metadata_is_allowed(
+            0o700,
+            effective_uid,
+            effective_uid
+        ));
+        assert!(key_parent_metadata_is_allowed(0o755, 0, effective_uid));
+        assert!(!key_parent_metadata_is_allowed(
+            0o770,
+            effective_uid,
+            effective_uid
+        ));
+        assert!(!key_parent_metadata_is_allowed(0o700, 1001, effective_uid));
     }
 
     #[cfg(unix)]
