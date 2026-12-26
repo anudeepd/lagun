@@ -129,21 +129,35 @@ pub struct Config {
 }
 
 fn existing_path(name: &str) -> Option<PathBuf> {
-    env_raw(name).map(|value| PathBuf::from(shellexpand_home(&value)))
+    env_raw(name).map(|value| shellexpand_home(&value))
 }
 
-/// Expand a leading `~` the way the Python CLI did with `Path.expanduser()`.
-fn shellexpand_home(value: &str) -> String {
+/// Expand leading `~` and `~/` paths without converting the home path to UTF-8.
+fn shellexpand_home(value: &str) -> PathBuf {
     if value == "~" {
-        return home_dir().to_string_lossy().into_owned();
+        return home_dir();
     }
     if let Some(rest) = value
         .strip_prefix("~/")
         .or_else(|| value.strip_prefix("~\\"))
     {
-        return home_dir().join(rest).to_string_lossy().into_owned();
+        return home_dir().join(rest.trim_start_matches(std::path::is_separator));
     }
-    value.to_string()
+    PathBuf::from(value)
+}
+
+fn master_key_file_path() -> Result<PathBuf, ConfigError> {
+    let Some(raw) = std::env::var_os("LAGUN_MASTER_KEY_FILE") else {
+        return Ok(home_dir().join(".lagun/master.key"));
+    };
+    let value = raw
+        .into_string()
+        .map_err(|_| ConfigError::new("LAGUN_MASTER_KEY_FILE must be valid UTF-8"))?;
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(home_dir().join(".lagun/master.key"));
+    }
+    Ok(shellexpand_home(value))
 }
 
 const LOOPBACKS: &[&str] = &["127.0.0.0/8", "::1/128"];
@@ -185,12 +199,12 @@ fn parse_trusted_proxies() -> Result<Vec<IpNet>, ConfigError> {
 impl Config {
     pub fn from_env() -> Result<Self, ConfigError> {
         let db_path = env_raw("LAGUN_DB")
-            .map(|value| PathBuf::from(shellexpand_home(&value)))
+            .map(|value| shellexpand_home(&value))
             .unwrap_or_else(|| home_dir().join(".lagun/lagun.db"));
 
         let ldap = env_raw("LAGUN_LDAP_CONFIG")
             .map(|value| -> Result<LdapConfig, ConfigError> {
-                let config_path = PathBuf::from(shellexpand_home(&value));
+                let config_path = shellexpand_home(&value);
                 let admin_users = env_raw("LAGUN_ADMIN_USERS")
                     .map(|raw| {
                         let mut users: Vec<String> = raw
@@ -227,7 +241,7 @@ impl Config {
         }
 
         let static_dir = existing_path("LAGUN_STATIC_DIR").filter(|path| path.is_dir());
-        let fallback_key_path = home_dir().join(".lagun/master.key");
+        let fallback_key_path = master_key_file_path()?;
 
         let config = Self {
             db_path,
@@ -382,6 +396,7 @@ mod tests {
         "LAGUN_LOG_FILE",
         "LAGUN_DEV",
         "LAGUN_DISABLE_KEYRING",
+        "LAGUN_MASTER_KEY_FILE",
     ];
 
     struct EnvGuard {
@@ -487,22 +502,28 @@ mod tests {
         guard.set("HOME", &home);
 
         assert_eq!(home_dir(), PathBuf::from(&home));
-        assert_eq!(PathBuf::from(shellexpand_home("~")), PathBuf::from(&home));
+        assert_eq!(shellexpand_home("~"), PathBuf::from(&home));
         assert_eq!(
-            PathBuf::from(shellexpand_home("~/nested/file")),
+            shellexpand_home("~/nested/file"),
             PathBuf::from(&home).join("nested").join("file")
         );
-        assert_eq!(shellexpand_home("~user/file"), "~user/file");
-        assert_eq!(shellexpand_home("/absolute"), "/absolute");
+        assert_eq!(
+            shellexpand_home("~//nested/file"),
+            PathBuf::from(&home).join("nested").join("file")
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            shellexpand_home("~/\\data.db"),
+            PathBuf::from(format!("{home}/\\data.db"))
+        );
+        assert_eq!(shellexpand_home("~user/file"), PathBuf::from("~user/file"));
+        assert_eq!(shellexpand_home("/absolute"), PathBuf::from("/absolute"));
 
         guard.unset("HOME");
         guard.unset("USERPROFILE");
         assert_eq!(home_dir(), PathBuf::from("."));
-        assert_eq!(PathBuf::from(shellexpand_home("~")), PathBuf::from("."));
-        assert_eq!(
-            PathBuf::from(shellexpand_home("~/x")),
-            PathBuf::from(".").join("x")
-        );
+        assert_eq!(shellexpand_home("~"), PathBuf::from("."));
+        assert_eq!(shellexpand_home("~/x"), PathBuf::from(".").join("x"));
         guard.set("HOME", &home);
 
         // Unset and all-empty lists fall back to loopback proxies.
@@ -526,6 +547,46 @@ mod tests {
         guard.set("LAGUN_TRUSTED_PROXIES", "not-an-address");
         let error = parse_trusted_proxies().unwrap_err();
         assert!(error.to_string().contains("not-an-address"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn home_expansion_preserves_non_utf8_home_bytes() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let guard = EnvGuard::capture();
+        guard.clear();
+        let home = OsString::from_vec(vec![b'/', b'h', b'o', 0xff]);
+        unsafe { std::env::set_var("HOME", &home) };
+
+        let config = Config::from_env().unwrap();
+        assert_eq!(
+            config.crypto.fallback_key_path,
+            PathBuf::from(&home).join(".lagun/master.key")
+        );
+        assert_eq!(
+            shellexpand_home("~/keys/master.key"),
+            PathBuf::from(&home).join("keys/master.key")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn non_utf8_master_key_path_is_rejected() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let guard = EnvGuard::capture();
+        guard.clear();
+        let invalid = OsString::from_vec(vec![b'/', b't', b'm', b'p', b'/', 0xff]);
+        unsafe { std::env::set_var("LAGUN_MASTER_KEY_FILE", invalid) };
+
+        let error = Config::from_env().unwrap_err();
+        assert!(
+            error.to_string().contains("LAGUN_MASTER_KEY_FILE"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -577,6 +638,7 @@ mod tests {
         guard.set("LAGUN_LOG_FILE", "~/lagun.log");
         guard.set("LAGUN_DEV", "1");
         guard.set("LAGUN_DISABLE_KEYRING", "1");
+        guard.set("LAGUN_MASTER_KEY_FILE", "  ~/keys/master.key  ");
         guard.set("LAGUN_ALLOWED_DB_HOSTS", " LOCALHOST, db.internal ,,");
         guard.set("LAGUN_AUDIT_WRITE_WARNING_INTERVAL_SECONDS", "-4");
         guard.set("LAGUN_SQLITE_BUSY_SECONDS", "2.5");
@@ -603,6 +665,24 @@ mod tests {
         assert_eq!(config.log_file, Some(home.join("lagun.log")));
         assert!(config.dev);
         assert!(config.crypto.disable_keyring);
+        assert_eq!(config.key_file_display(), home.join("keys/master.key"));
+        assert_eq!(
+            config.crypto.fallback_key_path,
+            home.join("keys/master.key")
+        );
+
+        // A whitespace-only master key path falls back to the default location.
+        guard.set("LAGUN_MASTER_KEY_FILE", "   ");
+        let fallback_key = Config::from_env().unwrap();
+        assert_eq!(
+            fallback_key.key_file_display(),
+            home.join(".lagun/master.key")
+        );
+        assert_eq!(
+            fallback_key.crypto.fallback_key_path,
+            home.join(".lagun/master.key")
+        );
+
         let ldap = config.ldap.expect("ldap config");
         assert_eq!(ldap.config_path, home.join("ldapgate.yaml"));
         assert_eq!(ldap.user_header, "x-user");
