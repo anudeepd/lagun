@@ -441,4 +441,22 @@ mod scope_tests {
             "{error}"
         );
     }
+
+    #[cfg(feature = "ldap")]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn apply_ldap_allowlist_without_embedded_auth_is_a_no_op() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut guard = EnvGuard::new();
+        guard.set("HOME", directory.path());
+        guard.set("LAGUN_DB", directory.path().join("lagun.db"));
+        guard.set("LAGUN_DISABLE_KEYRING", "1");
+        guard.unset("LAGUN_CONNECTIONS_CONFIG");
+        guard.unset("LAGUN_LDAP_CONFIG");
+        guard.unset("LAGUN_LDAP_PROXY_MODE");
+        let config = Config::from_env().unwrap();
+        let state = AppState::new(Arc::new(config)).await.unwrap();
+        state.apply_ldap_allowlist(&["alice".to_string()]).unwrap();
+        state.shutdown().await;
+    }
 }
