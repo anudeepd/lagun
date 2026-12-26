@@ -484,6 +484,7 @@ mod tests {
         let home = directory.path().to_string_lossy().into_owned();
         guard.clear();
         guard.set("HOME", &home);
+        guard.set("USERPROFILE", &home);
 
         assert_eq!(home_dir(), PathBuf::from(&home));
         assert_eq!(PathBuf::from(shellexpand_home("~")), PathBuf::from(&home));
@@ -505,6 +506,7 @@ mod tests {
         assert_eq!(PathBuf::from(shellexpand_home("~")), os_home);
         assert_eq!(PathBuf::from(shellexpand_home("~/x")), os_home.join("x"));
         guard.set("HOME", &home);
+        guard.set("USERPROFILE", &home);
 
         // Unset and all-empty lists fall back to loopback proxies.
         for value in [None, Some(""), Some(" , , ")] {
@@ -561,6 +563,7 @@ mod tests {
         let static_dir = directory.path().join("static");
         std::fs::create_dir_all(&static_dir).unwrap();
         guard.set("HOME", home.to_str().unwrap());
+        guard.set("USERPROFILE", home.to_str().unwrap());
 
         let defaults = Config::from_env().unwrap();
         assert!(defaults.ldap.is_none());
